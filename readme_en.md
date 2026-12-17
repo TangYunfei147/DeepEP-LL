@@ -36,6 +36,7 @@ The HT/LL/MegaMoE descriptions below apply to the Mesh+Clos backend.
 - **High-throughput prefill:** URMA dispatch and combine, integrated notify, and server-level token deduplication, supporting EP32/64/128/256; see the [Elastic guide](docs/elastic.md) for the detailed support matrix.
 - **Low-latency decode:** small-batch dispatch and combine through the same V2 interface for EP64/128.
 - **MegaMoE prefill (experimental):** W4A8 fused communication and expert computation for EP32/64/128.
+- **[MiniMax M3.1 prefill (experimental)](experiments/megamoe/M31_PREFILL_URMA.md)** fuses A4W4 and A8W4 routed layers with an A8W8 shared expert over direct URMA on four Ascend 950DT devices.
 - **MegaMoE decode (experimental):** small-batch W4A8 fused inference for EP64/128, using the same MegaMoE forward entry as prefill.
 - **MegaMoE BF16 inference and training (experimental):** inference and training on Ascend950 share one BF16 forward interface, with PyTorch autograd support for training.
 

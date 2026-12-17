@@ -26,6 +26,7 @@ Modified by Joyce_An 2026
 - **高吞吐 Prefill：** 基于 URMA 的 dispatch/combine，集成 notify 与 Server 级 token 去重，支持 EP32/64/128/256；具体支持范围见 [Elastic 文档](docs/elastic.md)。
 - **低时延 Decode：** 通过同一 V2 接口提供小批量 dispatch/combine，覆盖 EP64/128。
 - **MegaMoE Prefill（实验性）：** W4A8 通信与专家计算融合，覆盖 EP32/64/128。
+- **[MiniMax M3.1 Prefill（实验性）](experiments/megamoe/M31_PREFILL_URMA.md)** 在 Ascend 950DT 上使用 EP4 和直接 URMA 通信，融合 A4W4、A8W4 路由计算与 A8W8 共享专家。
 - **MegaMoE Decode（实验性）：** 小批量 W4A8 融合推理，覆盖 EP64/128，与 Prefill 共用同一个 MegaMoE 前向入口。
 - **MegaMoE BF16 推理与训练（实验性）：** Ascend950 上的推理和训练共用 BF16 前向接口，训练支持 PyTorch autograd。
 
