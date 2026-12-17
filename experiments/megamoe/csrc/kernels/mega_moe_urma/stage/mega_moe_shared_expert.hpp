@@ -550,8 +550,9 @@ public:
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
                 }
             } else {
-                using HighUbActivation = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<
-                    fp8_e4m3fn_t, bfloat16_t, 64U, 256U, false, false, !S::kRoutedFp4>;
+                using HighUbActivation =
+                    UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 64U, 256U, false, false,
+                                                                    !S::kRoutedFp4>;
                 constexpr uint32_t planeBytes = 64U * 256U * 2U;
                 static_assert(highUb + 2U * planeBytes <= kAiv1PersistentUbBase);
                 HighUbActivation op;

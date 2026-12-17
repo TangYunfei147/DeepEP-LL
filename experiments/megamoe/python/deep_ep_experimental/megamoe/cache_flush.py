@@ -53,11 +53,19 @@ class _CacheFlusher:
         self.prefetch = _function(self.acl, "aclrtCmoAsync", [ptr, size, ctypes.c_int, ptr], ctypes.c_int)
         self.src, self.dst, self.cmo = (torch.empty(self.size, dtype=torch.uint8, device=device) for _ in range(3))
         self._metadata = dict(
-            library=str(path), library_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-            cann_version_info_sha256=identity, architecture="dav-3510", aic_count=self.cores,
-            l2_cache_bytes=capacity, buffer_bytes=self.size, buffer_num=3, line_bytes=LINE_BYTES,
-            l2_steps=["aic_read", "d2d_copy", "cmo_prefetch"], icache_bytes=ICACHE_BYTES,
-            icache_nops=ICACHE_BYTES // 4, icache_task_type="MIX_AIC_1_2",
+            library=str(path),
+            library_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            cann_version_info_sha256=identity,
+            architecture="dav-3510",
+            aic_count=self.cores,
+            l2_cache_bytes=capacity,
+            buffer_bytes=self.size,
+            buffer_num=3,
+            line_bytes=LINE_BYTES,
+            l2_steps=["aic_read", "d2d_copy", "cmo_prefetch"],
+            icache_bytes=ICACHE_BYTES,
+            icache_nops=ICACHE_BYTES // 4,
+            icache_task_type="MIX_AIC_1_2",
         )
 
     def flush_l2(self):

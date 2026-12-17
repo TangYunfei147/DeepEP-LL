@@ -96,16 +96,18 @@ struct RoutedMxFp4Gmm1 {
             const uint32_t base = Banks::ABase + slot * Banks::ABytes;
             // CATLASS LoadData computes CeilDiv on both coordinates. Use
             // uint32_t coordinates, as in GetTile, instead of a static tla::_0.
-            auto a = tla::MakeTensor(res.l1Buf.GetBufferByByte<F>(base),
-                                     tla::MakeLayout<F, Copy::LayoutTagL1A>(rows, tileK), tla::MakeCoord(0U, 0U),
-                                     Catlass::Arch::PositionL1{});
+            auto a =
+                tla::MakeTensor(res.l1Buf.GetBufferByByte<F>(base), tla::MakeLayout<F, Copy::LayoutTagL1A>(rows, tileK),
+                                tla::MakeCoord(0U, 0U), Catlass::Arch::PositionL1{});
             auto b = tla::MakeTensor(res.l1Buf.GetBufferByByte<F>(base + slotBytes),
                                      tla::MakeLayout<F, Copy::LayoutTagL1B>(tileK, tileN), tla::MakeCoord(0U, 0U),
                                      Catlass::Arch::PositionL1{});
-            auto a0 = tla::MakeTensor(res.l0ABuf.GetBufferByByte<F>(slot * slotBytes),
-                                      tla::MakeLayout<F, Copy::LayoutTagL0A>(rows, tileK), Catlass::Arch::PositionL0A{});
-            auto b0 = tla::MakeTensor(res.l0BBuf.GetBufferByByte<F>(slot * slotBytes),
-                                      tla::MakeLayout<F, Copy::LayoutTagL0B>(tileK, tileN), Catlass::Arch::PositionL0B{});
+            auto a0 =
+                tla::MakeTensor(res.l0ABuf.GetBufferByByte<F>(slot * slotBytes),
+                                tla::MakeLayout<F, Copy::LayoutTagL0A>(rows, tileK), Catlass::Arch::PositionL0A{});
+            auto b0 =
+                tla::MakeTensor(res.l0BBuf.GetBufferByByte<F>(slot * slotBytes),
+                                tla::MakeLayout<F, Copy::LayoutTagL0B>(tileK, tileN), Catlass::Arch::PositionL0B{});
             auto as = tla::GetTile(la, tla::MakeCoord(0U, k / 32U), tla::MakeShape(rows, tileK / 32U));
             auto bs = tla::GetTile(lb, tla::MakeCoord(k / 32U, 0U), tla::MakeShape(tileK / 32U, tileN));
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(slot);

@@ -131,8 +131,16 @@ def summarize_eager_rank(rank, durations_us):
     position = (len(ordered) - 1) * 0.99
     lower = math.floor(position)
     p99 = ordered[lower] + (position - lower) * (ordered[lower + 1] - ordered[lower])
-    return dict(rank=rank, used_count=EAGER_TAIL_ROUNDS, median_us=median, p50_us=median,
-                p99_us=p99, avg_us=statistics.mean(ordered), min_us=ordered[0], max_us=ordered[-1])
+    return dict(
+        rank=rank,
+        used_count=EAGER_TAIL_ROUNDS,
+        median_us=median,
+        p50_us=median,
+        p99_us=p99,
+        avg_us=statistics.mean(ordered),
+        min_us=ordered[0],
+        max_us=ordered[-1],
+    )
 
 
 def summarize_eager_rounds(per_rank, *, timer_pass=False):
@@ -153,8 +161,12 @@ def summarize_eager_rounds(per_rank, *, timer_pass=False):
         percentile_method="linear_r7",
         per_rank_rounds_us=samples,
         per_rank_stats=rank_stats,
-        diagnostics=dict(rank_min_rounds_us=minima, rank_max_rounds_us=maxima,
-                         rank_min_mean_us=statistics.mean(minima), rank_max_mean_us=statistics.mean(maxima)),
+        diagnostics=dict(
+            rank_min_rounds_us=minima,
+            rank_max_rounds_us=maxima,
+            rank_min_mean_us=statistics.mean(minima),
+            rank_max_mean_us=statistics.mean(maxima),
+        ),
         timer_pass=bool(timer_pass),
     )
 
@@ -173,8 +185,10 @@ def validate_eager_report(report, world):
         raise ValueError("Invalid eager report field timer_pass")
     if type(recorded) is not int or recorded < EAGER_TAIL_ROUNDS:
         raise ValueError("Invalid recorded_rounds for eager statistics")
-    if not isinstance(samples, list) or len(samples) != world or any(
-        not isinstance(row, list) or len(row) != EAGER_TAIL_ROUNDS for row in samples
+    if (
+        not isinstance(samples, list)
+        or len(samples) != world
+        or any(not isinstance(row, list) or len(row) != EAGER_TAIL_ROUNDS for row in samples)
     ):
         raise ValueError("Expected the last 10 samples from each eager rank")
     expected = summarize_eager_rounds(samples, timer_pass=timer_pass)
@@ -199,14 +213,21 @@ def init_eager(torch, group, args, manifest):
         metadata = cache.metadata()
     except Exception as failure:
         error = str(failure)
-    collective_check(group, "eager cache initialization", error,
-                     {key: value for key, value in metadata.items() if key != "library"})
+    collective_check(
+        group, "eager cache initialization", error, {key: value for key, value in metadata.items() if key != "library"}
+    )
     store = dist.PrefixStore(group._prefix + "perf-hccl/", group._store)
     dist.init_process_group("hccl", store=store, rank=group.rank(), world_size=group.size())
-    manifest.update(engine="eager", protocol=EAGER_PROTOCOL, cache_flush=metadata,
-                    power_warmup_matmuls=20, operator_warmup_calls=5, formal_iterations=manifest["config"]["iters"],
-                    per_round_allreduce=dict(backend="hccl", op="sum", dtype="float32", numel=1),
-                    profiler=dict(level="Level1", aic_metrics="AiCoreNone", profile_memory=False, data_simplification=False))
+    manifest.update(
+        engine="eager",
+        protocol=EAGER_PROTOCOL,
+        cache_flush=metadata,
+        power_warmup_matmuls=20,
+        operator_warmup_calls=5,
+        formal_iterations=manifest["config"]["iters"],
+        per_round_allreduce=dict(backend="hccl", op="sum", dtype="float32", numel=1),
+        profiler=dict(level="Level1", aic_metrics="AiCoreNone", profile_memory=False, data_simplification=False),
+    )
     return cache
 
 
@@ -225,8 +246,19 @@ def profile_case(torch, args, config, group, case, bs, call, result, buffer, cac
     print(f"[LAUNCH] rank={rank} BS={bs} mma_type={manifest['mma_type']} native_backend={backend}", flush=True)
 
     def verify(phase, output, stats):
-        rows = accuracy(config, rank, world, bs, output, stats, 0, args.routing, group=group,
-                        golden_dir=args.golden_dir, input_kind=args.input)
+        rows = accuracy(
+            config,
+            rank,
+            world,
+            bs,
+            output,
+            stats,
+            0,
+            args.routing,
+            group=group,
+            golden_dir=args.golden_dir,
+            input_kind=args.input,
+        )
         (case / f"accuracy_{phase}.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
         if not all(item["passed"] for item in rows):
             raise AssertionError(f"BS={bs}: {phase} profile Golden failed")
@@ -250,10 +282,15 @@ def profile_case(torch, args, config, group, case, bs, call, result, buffer, cac
         raise RuntimeError("Unexpected kernel name for URMA")
     per_rank = group.all_gather([item["duration_us"] for item in samples], f"profiling BS={bs}")
     report = summarize_eager_rounds(per_rank, timer_pass=args.timer)
-    report.update(measurement="full_moe", backend=backend, mma_type=manifest["mma_type"],
-                  golden_verified=True, kernel_names=sorted({item["name"] for item in samples}),
-                  slowest_each_round_us=[max(row) for row in zip(*per_rank)],
-                  slowest_p50_us=statistics.median(report["diagnostics"]["rank_max_rounds_us"]))
+    report.update(
+        measurement="full_moe",
+        backend=backend,
+        mma_type=manifest["mma_type"],
+        golden_verified=True,
+        kernel_names=sorted({item["name"] for item in samples}),
+        slowest_each_round_us=[max(row) for row in zip(*per_rank)],
+        slowest_p50_us=statistics.median(report["diagnostics"]["rank_max_rounds_us"]),
+    )
     (case / "profiling.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     if rank == 0:
         print(f"[PERF] slowest P50={report['slowest_p50_us']:.3f} us", report["per_rank_stats"], flush=True)

@@ -23,7 +23,8 @@ bool is_pod_direct_urma_machine(int64_t world = 0, int64_t ranks_per_node = 0);
 
 int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, int64_t max_tokens, int64_t hidden,
                              int64_t shared_experts, int64_t shared_intermediate, int64_t local_experts,
-                             bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma, bool fp4_dispatch = false);
+                             bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma,
+                             bool fp4_dispatch = false);
 
 torch::Tensor allocate_urma_timer(const torch::Tensor& example);
 

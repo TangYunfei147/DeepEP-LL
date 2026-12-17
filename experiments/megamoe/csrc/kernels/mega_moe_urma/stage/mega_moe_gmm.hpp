@@ -653,9 +653,9 @@ namespace MegaMoeUrma {
 template <bool SeparateSigmoid>
 class UbRoutedActivation {
     using Op = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, false, true,
-                                                              SeparateSigmoid>;
-    using WeightedOp =
-        UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, true, true, SeparateSigmoid>;
+                                                               SeparateSigmoid>;
+    using WeightedOp = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, true, true,
+                                                                       SeparateSigmoid>;
     static_assert(128U * 1024U + 256U * 32U <= kAiv1PersistentUbBase);
     static constexpr auto offsets =
         UrmaMegaMoeImpl::Detail::BuildActivationMxQuantUbOffsets<bfloat16_t, 256U, 256U, true>();

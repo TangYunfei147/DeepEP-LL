@@ -115,7 +115,7 @@ __aicore__ inline void QuantizeInputBf16ToMxfp8(const Arguments& a, uint32_t wor
             auto* fp4ScalePtr = reinterpret_cast<__ubuf__ uint16_t*>(fp4ScaleUb.GetPhyAddr());
             auto* fp4RecipPtr = reinterpret_cast<__ubuf__ uint16_t*>(fp4RecipUb.GetPhyAddr());
             UrmaMegaMoeImpl::MxQuant::ComputeMxScale<fp4x2_e2m1_t>(maxExpPtr, fp4ScalePtr, fp4RecipPtr, scaleCount,
-                                                                    scaleLoops);
+                                                                   scaleLoops);
         }
         PipeBarrier<PIPE_V>();
         UrmaMegaMoeImpl::MxQuant::QuantizeMxFp8Data<fp8_e4m3fn_t>(bf16Ptr, recipPtr, fp8Ptr, elems, dataLoops);

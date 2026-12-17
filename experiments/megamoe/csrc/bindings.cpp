@@ -24,8 +24,7 @@ PYBIND11_MODULE(_C, module)
     module.attr("paired_gate_up_max_tokens") = MegaMoeOptimizedImpl::W4A8_PAIRED_GATE_UP_MAX_TOKENS;
     module.def("urma_shape_supported", &deepep::megamoe::urma_shape_supported, py::arg("world"),
                py::arg("local_experts"), py::arg("max_tokens"), py::arg("topk"), py::arg("hidden"),
-               py::arg("intermediate"), py::arg("is_a8w4"), py::arg("shared_experts"),
-               py::arg("fp4_dispatch") = false);
+               py::arg("intermediate"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("fp4_dispatch") = false);
     module.def("buffer_size", &deepep::megamoe::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
                py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false, py::arg("backend") = "mte",
                py::arg("route_weight_before_quant") = false, py::arg("fp4_dispatch") = false);

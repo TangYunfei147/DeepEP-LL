@@ -298,7 +298,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 }
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    bool require_optimized, const std::string& backend, bool route_weight_before_quant, bool fp4_dispatch)
+                    bool require_optimized, const std::string& backend, bool route_weight_before_quant,
+                    bool fp4_dispatch)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     TORCH_CHECK(!fp4_dispatch || backend == "urma", "MXFP4 dispatch requires URMA");
@@ -344,8 +345,8 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
         const int64_t reserve = static_cast<int64_t>(platform.system_workspace) + kReservedWorkspaceBytes;
         max_bytes = std::max(max_bytes, mte_ws + reserve);
     }
-    if (include_urma &&
-        urma_shape_supported(world, experts, max_tokens, topk, hidden, intermediate, is_a8w4, shared_experts, fp4_dispatch)) {
+    if (include_urma && urma_shape_supported(world, experts, max_tokens, topk, hidden, intermediate, is_a8w4,
+                                             shared_experts, fp4_dispatch)) {
         max_bytes =
             std::max(max_bytes, urma_workspace_bytes(world, intermediate, topk, max_tokens, hidden, shared_experts,
                                                      shared_intermediate, experts, route_weight_before_quant, platform,

@@ -108,7 +108,8 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     const int64_t workspace_cv = world == 16 ? 128 : 256;
     const int64_t max_recv_rows = world * max_tokens * topk;
     const int64_t num_experts = world * local_experts;
-    const Config layout = UrmaLayout(world, max_tokens, topk, hidden, max_recv_rows, workspace_cv, topk_weights_type, fp4_dispatch);
+    const Config layout =
+        UrmaLayout(world, max_tokens, topk, hidden, max_recv_rows, workspace_cv, topk_weights_type, fp4_dispatch);
     const uint64_t expanded_rows = static_cast<uint64_t>(max_tokens) * topk;
     const uint64_t groups = MegaMoeUrma::RouteGroupCapacity(max_recv_rows, static_cast<uint32_t>(local_experts));
     constexpr uint32_t kActRingGroups = 64U;
@@ -270,7 +271,8 @@ int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_token
                 "Invalid URMA expert count");
     const uint32_t weights_type = route_weight_before_quant ? 1U : 0U;
     return static_cast<int64_t>(
-        UrmaLayout(world, max_tokens, topk, hidden, world * max_tokens * topk, 128, weights_type, fp4_dispatch).symmetricBytes);
+        UrmaLayout(world, max_tokens, topk, hidden, world * max_tokens * topk, 128, weights_type, fp4_dispatch)
+            .symmetricBytes);
 }
 
 bool is_pod_direct_urma_machine(int64_t world, int64_t ranks_per_node)
@@ -293,15 +295,16 @@ bool is_pod_direct_urma_machine(int64_t world, int64_t ranks_per_node)
 
 int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, int64_t max_tokens, int64_t hidden,
                              int64_t shared_experts, int64_t shared_intermediate, int64_t local_experts,
-                             bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma, bool fp4_dispatch)
+                             bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma,
+                             bool fp4_dispatch)
 {
     MegaMoeUrma::Arguments dummy{};
     uint64_t bf16_x = 0;
     const int64_t reserved_si =
         shared_experts > 0 ? DefaultReservedSharedIntermediate(intermediate, shared_intermediate) : 0;
-    const uint64_t bytes = BuildUrmaWorkspaceLayout(dummy, bf16_x, 0, world, 0, intermediate, topk, max_tokens, hidden,
-                                                    shared_experts, reserved_si, local_experts,
-                                                    route_weight_before_quant ? 1U : 0U, platform, use_direct_urma, fp4_dispatch);
+    const uint64_t bytes = BuildUrmaWorkspaceLayout(
+        dummy, bf16_x, 0, world, 0, intermediate, topk, max_tokens, hidden, shared_experts, reserved_si, local_experts,
+        route_weight_before_quant ? 1U : 0U, platform, use_direct_urma, fp4_dispatch);
     TORCH_CHECK(bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()), "URMA workspace size overflow");
     return static_cast<int64_t>(bytes);
 }
@@ -342,9 +345,9 @@ UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int6
 {
     CheckTensor(example, 2, "plan input");
     TORCH_CHECK(bs > 0 && bs <= max_tokens, "URMA BS outside allocated capacity");
-    TORCH_CHECK(
-        urma_shape_supported(world, local_experts, max_tokens, topk, hidden_, intermediate, true, shared_experts, fp4_dispatch_),
-        "Unsupported URMA plan configuration");
+    TORCH_CHECK(urma_shape_supported(world, local_experts, max_tokens, topk, hidden_, intermediate, true,
+                                     shared_experts, fp4_dispatch_),
+                "Unsupported URMA plan configuration");
     const int64_t required =
         urma_buffer_size(world, local_experts, max_tokens, topk, hidden_, route_weight_before_quant, fp4_dispatch_);
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "URMA symmetric buffer needs ", required,
@@ -429,7 +432,8 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
     // strides and cvRows always match when ranks run with different active BS values.
     const int64_t cv_rows = SelectCv(world_, max_tokens_, variable_token_counts_);
     const int64_t max_recv_rows = world_ * max_tokens_ * topk_;
-    base_args_.config = UrmaLayout(world_, max_tokens_, topk_, hidden_, max_recv_rows, cv_rows, topk_weights_type_, fp4_dispatch_);
+    base_args_.config =
+        UrmaLayout(world_, max_tokens_, topk_, hidden_, max_recv_rows, cv_rows, topk_weights_type_, fp4_dispatch_);
     base_args_.config.bs = static_cast<uint32_t>(bs_);
     base_args_.config.intermediate = static_cast<uint32_t>(intermediate_);
     base_args_.config.localExperts = static_cast<uint32_t>(local_experts_);

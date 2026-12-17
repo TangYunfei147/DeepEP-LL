@@ -66,7 +66,7 @@ def test_q5_q2_independent_branches_and_cache_keys(routing):
             for k, expert in enumerate(token_ids):
                 pair = raw[expert // 2]
                 w1, w2 = [reference.unpack_weight(p)[expert % 2] for p in pair]
-                expected[row] += reference.expert_forward(q5[row:row + 1], w1, w2)[0] * probs[row, k]
+                expected[row] += reference.expert_forward(q5[row : row + 1], w1, w2)[0] * probs[row, k]
         expected += reference.expert_forward(q2, *shared_w)
         np.testing.assert_array_equal(outputs[rank][0], reference.bf16(expected))
     np.testing.assert_array_equal(np.concatenate([outputs[r][1] for r in range(4)]), counts)
@@ -107,14 +107,20 @@ def test_mixed_accuracy_rejects_wrong_dispatch_even_below_absolute_floor(tmp_pat
     assert golden.compare(a8_output, expected)["passed"]
 
     def tensor(values):
-        return SimpleNamespace(
-            float=lambda: tensor(values), cpu=lambda: SimpleNamespace(numpy=lambda: values)
-        )
+        return SimpleNamespace(float=lambda: tensor(values), cpu=lambda: SimpleNamespace(numpy=lambda: values))
 
     def verify(values):
         return accuracy(
-            config, 0, 4, 64, tensor(values), tensor(counts), 0,
-            group=SimpleNamespace(all_gather=lambda report, stage: [report]), golden_dir=tmp_path, input_kind="bf16",
+            config,
+            0,
+            4,
+            64,
+            tensor(values),
+            tensor(counts),
+            0,
+            group=SimpleNamespace(all_gather=lambda report, stage: [report]),
+            golden_dir=tmp_path,
+            input_kind="bf16",
         )[0]
 
     assert verify(expected)["passed"]

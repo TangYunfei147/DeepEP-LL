@@ -534,7 +534,9 @@ class SymmBuffer:
             from .urma_bootstrap import make_plan
 
             plan = make_plan(
-                self.group, ext.Plan, self.x[:bs],
+                self.group,
+                ext.Plan,
+                self.x[:bs],
                 self.intermediate_hidden,
                 self.num_topk,
                 self.num_experts // self.group.size(),
@@ -794,7 +796,9 @@ class _RoutedWeightPair(tuple):
 
     _legacy_preparation_lock = threading.Lock()
 
-    def __new__(cls, standard, planar=None, *, tiled=False, fused=True, allow_legacy_fallback=False, fp4_dispatch=False):
+    def __new__(
+        cls, standard, planar=None, *, tiled=False, fused=True, allow_legacy_fallback=False, fp4_dispatch=False
+    ):
         value = super().__new__(cls, standard)
         value._planar = planar
         value.tiled = tiled

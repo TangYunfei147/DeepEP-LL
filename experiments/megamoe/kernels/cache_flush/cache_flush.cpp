@@ -3,8 +3,8 @@
 #include "kernel_operator.h"
 
 // 每个 AIC 读取独立连续分片。volatile 保证每条 512 B 缓存行都产生一次真实的 GM 访问。
-extern "C" [[bisheng::core_ratio(1, 0)]] __global__ __aicore__ void benchmark_read_l2_lines(
-    GM_ADDR buffer, uint64_t bytes_per_core)
+extern "C" [[bisheng::core_ratio(1, 0)]] __global__ __aicore__ void benchmark_read_l2_lines(GM_ADDR buffer,
+                                                                                            uint64_t bytes_per_core)
 {
 #if defined(__NPU_DEVICE__)
     const uint64_t start = static_cast<uint64_t>(AscendC::GetBlockIdx()) * bytes_per_core;

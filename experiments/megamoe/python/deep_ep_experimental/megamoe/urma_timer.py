@@ -114,17 +114,19 @@ def export_rank_timer(timer, directory, rank, world, *, timer_ranks=None, clock_
     owners = counters.reshape(-1, 3, 8, 16)[:, 2]
     active = [i for i, row in enumerate(owners) if row[1, 3] or row[5, 3]]
     qps = 1 + max(active, default=0) // (world - 1)
-    bandwidth = urma_trace.communication_bandwidth(
-        counters, rank, world=world, qps_per_peer=qps, clock_mhz=clock_mhz
-    )
+    bandwidth = urma_trace.communication_bandwidth(counters, rank, world=world, qps_per_peer=qps, clock_mhz=clock_mhz)
     bandwidth.update(diagnostic_only=True, selected_timer_ranks=timer_ranks)
     _write_json(directory / "communication_bandwidth.json", bandwidth)
     trace = urma_trace.decode_trace(raw, rank=rank, clock_mhz=clock_mhz)
     _write_json(directory / "urma_trace.json", trace)
     stages = stage_summary(trace, bandwidth)
     _write_json(directory / "stages.json", stages)
-    return dict(rank=rank, aic=trace["metadata"]["engine_count"] // 3,
-                record_count=trace["metadata"]["record_count"], bandwidth=bandwidth)
+    return dict(
+        rank=rank,
+        aic=trace["metadata"]["engine_count"] // 3,
+        record_count=trace["metadata"]["record_count"],
+        bandwidth=bandwidth,
+    )
 
 
 def save_urma_timer(timer_dir, timer, rank, group, bs):

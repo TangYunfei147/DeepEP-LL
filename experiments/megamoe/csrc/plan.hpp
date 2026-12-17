@@ -118,7 +118,8 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant = false, bool variable_token_counts = false,
-                            bool include_urma = false, int64_t shared_intermediate = 0, bool include_mte = true, bool fp4_dispatch = false);
+                            bool include_urma = false, int64_t shared_intermediate = 0, bool include_mte = true,
+                            bool fp4_dispatch = false);
 
 torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend = "mte");
 

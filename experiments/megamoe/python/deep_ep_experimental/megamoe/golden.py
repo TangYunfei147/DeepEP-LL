@@ -134,7 +134,13 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     import numpy as np
     from .benchmark import inputs
     from .reference import (
-        bf16, dequantize_input, expert_forward, make_weights, quantize_input, quantize_input_fp4, unpack_weight,
+        bf16,
+        dequantize_input,
+        expert_forward,
+        make_weights,
+        quantize_input,
+        quantize_input_fp4,
+        unpack_weight,
     )
 
     if workers < 1 or chunk_tokens < 1 or not ranks or len(set(ranks)) != len(ranks):

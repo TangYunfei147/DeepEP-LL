@@ -165,9 +165,7 @@ def _prepare_single_expert_record(l1_entry, l2_entry, *, shared: bool, input_lay
         if input_layout != "nd" or _format_class(w1) != 2 or _format_class(w2) != 2:
             raise ValueError("Prepare Q5/Q2 TensorList from raw ND weights")
         # Own one layout for all calls. A Q5 plan never falls back to MTE.
-        pair = api.transform_weights_for_mega_moe(
-            (w1.clone(), s1), (w2.clone(), s2), shared=shared, layout="urma_q5"
-        )
+        pair = api.transform_weights_for_mega_moe((w1.clone(), s1), (w2.clone(), s2), shared=shared, layout="urma_q5")
         return {"tiled": pair, "fused": pair, "planar": pair}
     if w1.dtype == torch.bfloat16:
         pair = ((w1, None), (w2, None))
@@ -415,6 +413,4 @@ def prepare_weights_for_mega_moe(
     packed ND pairs or input_layout='cann_q5' pairs with FRACTAL_NZ W1
     and FRACTAL_NZ_C0_32 W2. Shared inputs are always E4M3FN ND.
     """
-    return PreparedWeights(
-        l1_weights, l2_weights, shared=shared, input_layout=input_layout, fp4_dispatch=fp4_dispatch
-    )
+    return PreparedWeights(l1_weights, l2_weights, shared=shared, input_layout=input_layout, fp4_dispatch=fp4_dispatch)

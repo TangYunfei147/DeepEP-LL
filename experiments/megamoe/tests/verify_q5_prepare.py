@@ -48,17 +48,30 @@ def main():
             sf = scale.view(torch.uint8).cpu().numpy()[0]
             np.testing.assert_array_equal(data, expected[i][0])
             np.testing.assert_array_equal(sf, expected[i][1])
-            print(json.dumps(dict(
-                projection=f"W{i + 1}", tensor_list=list_mode, format=int(torch_npu.get_npu_format(nz)),
-                verified_bytes=data.size, verified_scales=sf.size, distinct_bytes=np.unique(data).size,
-            )), flush=True)
+            print(
+                json.dumps(
+                    dict(
+                        projection=f"W{i + 1}",
+                        tensor_list=list_mode,
+                        format=int(torch_npu.get_npu_format(nz)),
+                        verified_bytes=data.size,
+                        verified_scales=sf.size,
+                        distinct_bytes=np.unique(data).size,
+                    )
+                ),
+                flush=True,
+            )
 
     shared = []
     for n, k in ((2 * intermediate, hidden), (hidden, intermediate)):
         data = rng.integers(0, 127, (1, n, k), dtype=np.uint8)
         scales = rng.integers(1, 254, (1, n, k // 64, 2), dtype=np.uint8)
-        shared.append((torch.from_numpy(data).npu().view(torch.float8_e4m3fn),
-                       torch.from_numpy(scales).npu().view(torch.float8_e8m0fnu)))
+        shared.append(
+            (
+                torch.from_numpy(data).npu().view(torch.float8_e4m3fn),
+                torch.from_numpy(scales).npu().view(torch.float8_e8m0fnu),
+            )
+        )
     owner = prepare_weights_for_mega_moe(*shared, shared=True, fp4_dispatch=True)
     shared1, shared2, _ = owner.select_for_call("tiled")
     for src, dst in zip(shared, (shared1, shared2)):
