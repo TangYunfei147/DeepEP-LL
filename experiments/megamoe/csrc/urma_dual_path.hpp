@@ -295,7 +295,8 @@ struct DirectUrmaContext {
         use_clos = clos_mode;
         if (world <= 1U || symmetric_bytes < sizeof(PeerProbe)) return;
 
-        const bool wantHybrid = use_clos && (world == 4U);
+        const char* only = std::getenv("DEEPEP_MEGAMOE_URMA_CLOS_ONLY");
+        const bool wantHybrid = use_clos && world == 4U && !(only && std::strcmp(only, "1") == 0);
         int32_t localId = -1;
         EndpointDesc closDesc{};
         EndpointDescInit(&closDesc, 1U);
@@ -315,38 +316,22 @@ struct DirectUrmaContext {
             }
         }
 
-        aclrtStream stream = nullptr;
-        CheckAcl(aclrtCreateStream(&stream), "aclrtCreateStream");
-
+        // The board rejects D2H from peer HBM. Exchange only topology and
+        // endpoint records on the existing host control group. No token,
+        // scale or expert data passes through this initialization path.
+        auto exchange = [&](const void* src, size_t bytes, const char* stage) {
+            pybind11::gil_scoped_acquire gil;
+            auto control = pybind11::module_::import("deep_ep_experimental.megamoe.urma_bootstrap");
+            auto packet = pybind11::bytes(static_cast<const char*>(src), bytes);
+            auto result = control.attr("exchange")(packet, stage, rank, world).cast<std::string>();
+            if (result.size() != bytes * world) throw std::runtime_error("Invalid URMA bootstrap size");
+            return result;
+        };
         try {
-            constexpr size_t kProbeBytes = sizeof(PeerProbe);
-            PeerProbe savedProbe{};
-            aclshmemx_barrier_all_on_stream(stream);
-            CheckAcl(aclrtSynchronizeStream(stream), "barrier0");
-
-            CheckAcl(aclrtMemcpy(&savedProbe, kProbeBytes, reinterpret_cast<void*>(symmetric_address), kProbeBytes,
-                                 ACL_MEMCPY_DEVICE_TO_HOST),
-                     "save_probe");
-            CheckAcl(aclrtMemcpy(reinterpret_cast<void*>(symmetric_address), kProbeBytes, &localProbe, kProbeBytes,
-                                 ACL_MEMCPY_HOST_TO_DEVICE),
-                     "put_probe");
-            aclshmemx_barrier_all_on_stream(stream);
-            CheckAcl(aclrtSynchronizeStream(stream), "barrier1");
-
+            const auto records = exchange(&localProbe, sizeof(PeerProbe), "topology");
             std::vector<PeerProbe> probes(world);
-            bool allPeersReady = true;
-            for (uint32_t p = 0U; p < world; ++p) {
-                void* peer_sym = aclshmem_ptr(reinterpret_cast<void*>(symmetric_address), static_cast<int32_t>(p));
-                if (peer_sym == nullptr) {
-                    allPeersReady = false;
-                    break;
-                }
-                CheckAcl(aclrtMemcpy(&probes[p], kProbeBytes, peer_sym, kProbeBytes, ACL_MEMCPY_DEVICE_TO_HOST),
-                         "get_probe");
-                if (probes[p].ok == 0U) {
-                    allPeersReady = false;
-                }
-            }
+            std::memcpy(probes.data(), records.data(), records.size());
+            bool allPeersReady = std::all_of(probes.begin(), probes.end(), [](const auto& v) { return v.ok != 0U; });
             bool hybridClosMesh = wantHybrid && allPeersReady;
             if (allPeersReady && (!use_clos || hybridClosMesh)) {
                 bool meshReachable = true;
@@ -365,20 +350,7 @@ struct DirectUrmaContext {
                     hybridClosMesh = meshReachable;
                 }
             }
-            aclshmemx_barrier_all_on_stream(stream);
-            CheckAcl(aclrtSynchronizeStream(stream), "barrier2");
-
-            CheckAcl(aclrtMemcpy(reinterpret_cast<void*>(symmetric_address), kProbeBytes, &savedProbe, kProbeBytes,
-                                 ACL_MEMCPY_HOST_TO_DEVICE),
-                     "restore_probe");
-            aclshmemx_barrier_all_on_stream(stream);
-            CheckAcl(aclrtSynchronizeStream(stream), "barrier3");
-
-            if (!allPeersReady) {
-                aclrtDestroyStream(stream);
-                stream = nullptr;
-                return;
-            }
+            if (!allPeersReady) return;
 
             auto addEndpoint = [&](const EndpointDesc& want) -> uint32_t {
                 for (uint32_t idx = 0U; idx < static_cast<uint32_t>(endpoints.size()); ++idx) {
@@ -421,9 +393,6 @@ struct DirectUrmaContext {
             }
 
             const size_t kBootBytes = static_cast<size_t>(world) * sizeof(PeerTarget);
-            if (kBootBytes > symmetric_bytes) {
-                throw std::runtime_error("DirectUrma: symmetric buffer too small for bootstrap");
-            }
             std::vector<PeerTarget> localTargets(world);
             for (uint32_t p = 0U; p < world; ++p) {
                 if (p == rank) continue;
@@ -436,37 +405,12 @@ struct DirectUrmaContext {
             }
 
             std::vector<PeerTarget> remoteForMe(world);
-            std::vector<uint8_t> savedBoot(kBootBytes, 0);
-            aclshmemx_barrier_all_on_stream(stream);
-            CheckAcl(aclrtSynchronizeStream(stream), "boot_barrier0");
-            CheckAcl(aclrtMemcpy(savedBoot.data(), kBootBytes, reinterpret_cast<void*>(symmetric_address), kBootBytes,
-                                 ACL_MEMCPY_DEVICE_TO_HOST),
-                     "save_boot_sym");
-            CheckAcl(aclrtMemcpy(reinterpret_cast<void*>(symmetric_address), kBootBytes, localTargets.data(),
-                                 kBootBytes, ACL_MEMCPY_HOST_TO_DEVICE),
-                     "put_boot_sym");
-            aclshmemx_barrier_all_on_stream(stream);
-            CheckAcl(aclrtSynchronizeStream(stream), "boot_barrier1");
+            const auto targets = exchange(localTargets.data(), kBootBytes, "endpoints");
             for (uint32_t p = 0U; p < world; ++p) {
                 if (p == rank) continue;
-                void* peer_sym = aclshmem_ptr(reinterpret_cast<void*>(symmetric_address), static_cast<int32_t>(p));
-                if (peer_sym == nullptr) {
-                    throw std::runtime_error("DirectUrma: aclshmem_ptr(peer) returned null");
-                }
-                auto* peerSlot = static_cast<uint8_t*>(peer_sym) + static_cast<size_t>(rank) * sizeof(PeerTarget);
-                CheckAcl(aclrtMemcpy(&remoteForMe[p], sizeof(PeerTarget), peerSlot, sizeof(PeerTarget),
-                                     ACL_MEMCPY_DEVICE_TO_HOST),
-                         "get_boot_sym");
+                std::memcpy(&remoteForMe[p], targets.data() + p * kBootBytes + rank * sizeof(PeerTarget),
+                            sizeof(PeerTarget));
             }
-            aclshmemx_barrier_all_on_stream(stream);
-            CheckAcl(aclrtSynchronizeStream(stream), "boot_barrier2");
-            CheckAcl(aclrtMemcpy(reinterpret_cast<void*>(symmetric_address), kBootBytes, savedBoot.data(), kBootBytes,
-                                 ACL_MEMCPY_HOST_TO_DEVICE),
-                     "restore_boot_sym");
-            aclshmemx_barrier_all_on_stream(stream);
-            CheckAcl(aclrtSynchronizeStream(stream), "boot_barrier3");
-            aclrtDestroyStream(stream);
-            stream = nullptr;
 
             std::vector<uint32_t> peerRanks;
             peerRanks.reserve(world - 1U);
@@ -475,6 +419,10 @@ struct DirectUrmaContext {
             }
             const uint32_t numPeers = static_cast<uint32_t>(peerRanks.size());
             const uint32_t qpsPerPeer = hybridClosMesh ? 2U : 1U;
+            if (std::getenv("DEEPEP_MEGAMOE_URMA_LOG")) {
+                std::fprintf(stderr, "[URMA] rank=%u transport=%s qps_per_peer=%u\n", rank,
+                             hybridClosMesh ? "Hybrid" : (use_clos ? "CLOS" : "FullMesh"), qpsPerPeer);
+            }
             const uint32_t totalChannels = numPeers * qpsPerPeer;
             channels.assign(totalChannels, 0U);
             names.resize(totalChannels);
@@ -579,9 +527,6 @@ struct DirectUrmaContext {
             CheckAcl(aclrtMemcpy(dev_table, tableBytes, table.data(), tableBytes, ACL_MEMCPY_HOST_TO_DEVICE),
                      "copy_dev_table");
         } catch (...) {
-            if (stream != nullptr) {
-                aclrtDestroyStream(stream);
-            }
             Destroy();
             throw;
         }

@@ -8,10 +8,12 @@
 #include "kernels/mega_moe_urma/mega_moe_urma_tiling.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_compute_contract.hpp"
 #include "kernels/mega_moe_common/epilogue/quant/mx_quant_compute_scale.hpp"
+#include "kernels/mega_moe_common/epilogue/quant/mxfp4_quant.hpp"
 #include "kernels/mega_moe_common/epilogue/quant/mxfp8_quant.hpp"
 
-// On-the-fly in-kernel BF16 -> MXFP8 input quantization (and MXFP8 -> BF16
-// dequantization when prequantized FP8 input is paired with a BF16 shared expert).
+// BF16 -> MXFP8 for shared (also for normal routing). Mixed-precision
+// routing independently rounds the same input to MXFP4, never via FP8.
+// Prequantized FP8 -> BF16 is only for the BF16 shared expert.
 // Runs across all S::kVectorCores AIVs inside PrepareDeviceRoutes before SyncAll #1.
 
 namespace MegaMoeUrma {
@@ -36,8 +38,15 @@ __aicore__ inline void QuantizeInputBf16ToMxfp8(const Arguments& a, uint32_t wor
     constexpr uint32_t kBf16Off = 0U;
     constexpr uint32_t kFp8Off = 32U * 1024U;
     constexpr uint32_t kMaxExpOff = 48U * 1024U;
-    constexpr uint32_t kScaleOff = 52U * 1024U;
-    constexpr uint32_t kRecipOff = 56U * 1024U;
+    // At most 512 groups per chunk. The 4 KiB after maxExp's start holds
+    // uint16 maxima, two byte scale vectors and two BF16 reciprocal vectors.
+    constexpr uint32_t kGroups = 16384U / 32U;
+    constexpr uint32_t kScaleOff = kMaxExpOff + 2U * kGroups;
+    constexpr uint32_t kFp4ScaleOff = kScaleOff + kGroups;
+    constexpr uint32_t kRecipOff = kFp4ScaleOff + kGroups;
+    constexpr uint32_t kFp4RecipOff = kRecipOff + 2U * kGroups;
+    constexpr uint32_t kFp4Off = kFp4RecipOff + 2U * kGroups;
+    static_assert(kFp4Off + kMaxChunkRows * kHidden / 2U <= kBufStride);
     static_assert(2U * kBufStride <= kRequiredUbBytes);
 
     GlobalTensor<bfloat16_t> srcGm;
@@ -45,6 +54,11 @@ __aicore__ inline void QuantizeInputBf16ToMxfp8(const Arguments& a, uint32_t wor
     srcGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.rawBf16X));
     dstX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(a.quantX));
     dstScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(a.quantXScale));
+    GlobalTensor<uint8_t> dstFp4, dstFp4Scale;
+    if constexpr (S::kRoutedFp4) {
+        dstFp4.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(a.routedQuantX));
+        dstFp4Scale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(a.routedQuantXScale));
+    }
 
     LocalTensor<bfloat16_t> bf16Ub[2] = {
         LocalTensor<bfloat16_t>(TPosition::VECCALC, kBf16Off, kMaxChunkRows * kHidden),
@@ -91,17 +105,35 @@ __aicore__ inline void QuantizeInputBf16ToMxfp8(const Arguments& a, uint32_t wor
         auto* maxExpPtr = reinterpret_cast<__ubuf__ uint16_t*>(maxExpUb[ping].GetPhyAddr());
         auto* scalePtr = reinterpret_cast<__ubuf__ uint16_t*>(scaleUb[ping].GetPhyAddr());
         auto* recipPtr = reinterpret_cast<__ubuf__ uint16_t*>(recipUb[ping].GetPhyAddr());
+        LocalTensor<uint8_t> fp4Ub(TPosition::VECCALC, ping * kBufStride + kFp4Off, kMaxChunkRows * kHidden / 2U);
+        LocalTensor<uint8_t> fp4ScaleUb(TPosition::VECCALC, ping * kBufStride + kFp4ScaleOff, kGroups);
+        LocalTensor<uint16_t> fp4RecipUb(TPosition::VECCALC, ping * kBufStride + kFp4RecipOff, kGroups);
         UrmaMegaMoeImpl::MxQuant::ComputeGroupMaxExp(bf16Ptr, maxExpPtr, elems, dataLoops);
         PipeBarrier<PIPE_V>();
         UrmaMegaMoeImpl::MxQuant::ComputeMxScale<fp8_e4m3fn_t>(maxExpPtr, scalePtr, recipPtr, scaleCount, scaleLoops);
+        if constexpr (S::kRoutedFp4) {
+            auto* fp4ScalePtr = reinterpret_cast<__ubuf__ uint16_t*>(fp4ScaleUb.GetPhyAddr());
+            auto* fp4RecipPtr = reinterpret_cast<__ubuf__ uint16_t*>(fp4RecipUb.GetPhyAddr());
+            UrmaMegaMoeImpl::MxQuant::ComputeMxScale<fp4x2_e2m1_t>(maxExpPtr, fp4ScalePtr, fp4RecipPtr, scaleCount,
+                                                                    scaleLoops);
+        }
         PipeBarrier<PIPE_V>();
         UrmaMegaMoeImpl::MxQuant::QuantizeMxFp8Data<fp8_e4m3fn_t>(bf16Ptr, recipPtr, fp8Ptr, elems, dataLoops);
+        if constexpr (S::kRoutedFp4) {
+            auto* fp4Ptr = reinterpret_cast<__ubuf__ int8_t*>(fp4Ub.GetPhyAddr());
+            auto* fp4RecipPtr = reinterpret_cast<__ubuf__ uint16_t*>(fp4RecipUb.GetPhyAddr());
+            UrmaMegaMoeImpl::MxQuant::QuantizeMxFp4Data<fp4x2_e2m1_t>(bf16Ptr, fp4RecipPtr, fp4Ptr, elems, dataLoops);
+        }
         SetFlag<HardEvent::V_MTE2>(ev);
         SetFlag<HardEvent::V_MTE3>(ev);
 
         WaitFlag<HardEvent::V_MTE3>(ev);
         DataCopy(dstX[gmRow * kHidden], fp8Ub[ping], elems);
         DataCopyPad(dstScale[gmRow * kScaleCols], scaleUb[ping], {1U, scaleCount, 0U, 0U, 0U});
+        if constexpr (S::kRoutedFp4) {
+            DataCopy(dstFp4[gmRow * S::kDispatchXBytes], fp4Ub, elems / 2U);
+            DataCopyPad(dstFp4Scale[gmRow * kScaleCols], fp4ScaleUb, {1U, scaleCount, 0U, 0U, 0U});
+        }
         SetFlag<HardEvent::MTE3_V>(ev);
 
         offset += rows;

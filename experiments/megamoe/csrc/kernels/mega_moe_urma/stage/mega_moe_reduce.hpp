@@ -845,6 +845,9 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     // and 4*TopK*4B is 32B-aligned (even TopK), so every AIV reduces ready early groups
     // immediately instead of 4 AIVs stalling until the last SharedGmm2 group completes.
     constexpr bool kEnableGroupInterleave = FuseShared && ((TopK & 1U) == 0U);
+    // A routed-only spill rounds to BF16 before adding the shared result.
+    // Q5/Q2 must add shared in FP32 and round the complete sum just once.
+    constexpr bool kAllowPreReduce = FuseShared && !S::kRoutedFp4;
     const uint32_t groupSpan = workers * 4U;
     const uint32_t fullGroups = kEnableGroupInterleave ? (args.config.bs / groupSpan) : 0U;
     const uint32_t fullGroupTokens = fullGroups * 4U;
@@ -953,7 +956,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
         }
     }
     for (uint32_t word = 0U; word < Ub::issuedBytes / 4U; ++word) issued.SetValue(word, 0U);
-    if constexpr (FuseShared) {
+    if constexpr (kAllowPreReduce) {
         for (uint32_t word = 0U; word < Ub::preReducedBytes / 4U; ++word) preReduced.SetValue(word, 0U);
     }
     if (!allInputsReady) {
@@ -984,12 +987,14 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                     sharedReadyMask |= (uint64_t{1} << sharedGroup);
                     GenericGateReduceInputs();
                 }
-                if (GenericReduceBitSet(preReduced, token)) {
-                    GenericSetReduceBit(issued, token);
-                    pipeline.SubmitToken(token, globalToken, PipelineT::kModeAddShared);
-                    ++admitted;
-                    progress = true;
-                    continue;
+                if constexpr (kAllowPreReduce) {
+                    if (GenericReduceBitSet(preReduced, token)) {
+                        GenericSetReduceBit(issued, token);
+                        pipeline.SubmitToken(token, globalToken, PipelineT::kModeAddShared);
+                        ++admitted;
+                        progress = true;
+                        continue;
+                    }
                 }
             }
             bool newlyObserved = false;
@@ -1004,7 +1009,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
             ++admitted;
             progress = true;
         }
-        if constexpr (FuseShared) {
+        if constexpr (kAllowPreReduce) {
             if (!progress && admitted != owned) {
                 uint32_t preCount = 0U;
                 for (uint32_t token = 0U; token < owned; ++token) {

@@ -9,6 +9,7 @@
 #include "kernels/mega_moe_urma/common/mega_moe_route_views.hpp"
 #include "kernels/mega_moe_urma/stage/mega_moe_route_prepare.hpp"
 #include "kernels/mega_moe_urma/catlass_gmm/mega_moe_continuous_matmul.hpp"
+#include "kernels/mega_moe_urma/catlass_gmm/mega_moe_mxfp4_gmm1.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_completion.hpp"
 #include "kernels/mega_moe_urma/stage/mega_moe_pack.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_transport.hpp"
@@ -82,8 +83,8 @@ __aicore__ inline bool IsGatherRingSlotFree(const Arguments& args, uint32_t grou
            static_cast<int32_t>(FragmentGmm1Tiles<S>(args, prevFrag));
 }
 
-template <class S>
-__aicore__ inline void WaitGmm2RingSlots(const Arguments& args, const Fragment& fragment)
+template <class S, class TimerT>
+__aicore__ inline void WaitGmm2RingSlots(const Arguments& args, const Fragment& fragment, TimerT& timer)
 {
     const uint32_t R = args.gmm2RingCvs;
     if (R == 0U) return;
@@ -96,7 +97,16 @@ __aicore__ inline void WaitGmm2RingSlots(const Arguments& args, const Fragment& 
         const uint32_t needed = segment.cv - R + 1U;
         const uint32_t flagIdx = peerOrd * R + slot;
         if (ReadGmByPassDCache(ComputeFlag(args.gmm2SlotFree, flagIdx)) < static_cast<int32_t>(needed)) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+            const auto start = timer.TraceBegin();
+#endif
             WaitComputeFlag(args.gmm2SlotFree, flagIdx, needed);
+#ifdef DEEPEP_MEGAMOE_TIMER
+            TraceMeta meta;
+            meta.peer = segment.sourceRank;
+            meta.cv = segment.cv;
+            timer.TraceEnd(TraceEvent::WaitGmm2Ring, start, meta);
+#endif
         }
     }
 }
@@ -154,9 +164,11 @@ using UrmaRoutedGmmConfig =
                                        false, false, false, false, false, true>;
 using UrmaInputRows = UrmaMegaMoeImpl::GmmKernel::SegmentedRowIO<RowSegment, true, false, RuntimeGroupSegments>;
 using UrmaOutputRows = UrmaMegaMoeImpl::GmmKernel::SegmentedRowIO<RowSegment, false, true, RuntimeGroupSegments>;
-// Only URMA uses a separate FP32 sigmoid, matching the NPU cascade's operation order.
+// CANN Q5/Q2 divides gate by (1 + exp(-gate)) directly in FP32.
+// The previous URMA paths retain their separate FP32 sigmoid.
+template <class S>
 using UrmaActivation = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, kActivationTileM,
-                                                                       kComputeTileN, false, false, true>;
+                                                                       kComputeTileN, false, false, !S::kRoutedFp4>;
 
 // Tie the host-testable memory contract to the shared arithmetic's real UB
 // layout. Top-k weights are consumed by Reduce, so no prefetch buffer exists.
@@ -180,7 +192,7 @@ __aicore__ inline RowIO FragmentRowIO(const Arguments& args, const Fragment& fra
             args.config.rank,
             reinterpret_cast<GM_ADDR>(args.symmetric + args.config.receiveXOffset),
             reinterpret_cast<GM_ADDR>(args.symmetric + args.config.receiveScaleOffset),
-            S::kHidden,
+            S::kDispatchXBytes,
             S::kHidden / 32U,
             reinterpret_cast<GM_ADDR>(args.gmm2Output),
             reinterpret_cast<GM_ADDR>(args.symmetric + args.config.returnYOffset),
@@ -260,10 +272,17 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
         // In particular, never retain the last GMM1 flag while blocking on
         // its activation: that would prevent the helper from making progress.
         // Earlier ready publications are progressed independently by paired AIV1.
-        const uint64_t wait = 0U;
-        if (!ready) WaitComputeFlag(flags, fragmentIndex, expected);
+        if (!ready) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+            const auto start = timer.TraceBegin();
+#endif
+            WaitComputeFlag(flags, fragmentIndex, expected);
+#ifdef DEEPEP_MEGAMOE_TIMER
+            timer.TraceEnd(gmm1 ? TraceEvent::WaitInputScale : TraceEvent::WaitActivation, start, fragmentMeta);
+#endif
+        }
         if (!gmm1 && args.gmm2RingCvs != 0U) {
-            WaitGmm2RingSlots<S>(args, fragment);
+            WaitGmm2RingSlots<S>(args, fragment, timer);
         }
     }
     const Phase phase = gmm1 ? Phase::Gmm1 : Phase::Gmm2;
@@ -281,6 +300,13 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
     }
     pipeline.SetRowIO(rowIO);
     pipeline.Begin();  // Idempotent; only the invocation's first owned tile opens events.
+    if constexpr (S::kRoutedFp4 && g_coreType == AIV) {
+        // Keep the AIV0 context for GMM2 but issue no W1 dequant or B credits.
+        if (gmm1) {
+            timer.End(phase);
+            return;
+        }
+    }
     const uint32_t count = schedule.GetTileNum();
     for (uint32_t tile = firstTile; tile < count; tile += S::kCubeCores) {
         const auto coord = schedule.GetBlockCoord(tile);
@@ -293,7 +319,16 @@ __aicore__ inline void RunComputeFragment(const Arguments& args, uint32_t block,
         if constexpr (g_coreType == AIC) {
             const uint64_t start = timer.TraceBegin();
             completion.Acquire();
-            pipeline.Compute(m, n, rows, columns);
+            if constexpr (S::kRoutedFp4) {
+                if (gmm1) {
+                    static_assert(kGmm1LogicalTileN == 128U && S::kIntermediate % 128U == 0U);
+                    RoutedMxFp4Gmm1<S::kHidden, S::kGmm1Columns>::Compute(addresses, rowIO, m, 2U * n, rows);
+                } else {
+                    pipeline.Compute(m, n, rows, columns);
+                }
+            } else {
+                pipeline.Compute(m, n, rows, columns);
+            }
             timer.TraceEnd(gmm1 ? TraceEvent::Gmm1Tile : TraceEvent::Gmm2Tile, start, tileMeta);
             // Enqueue actual FIX completion, then announce issue. Scalar does
             // not wait for the output and cannot publish compute-ready here.
@@ -441,7 +476,7 @@ __aicore__ inline void GatherInputScale(const Arguments& a, const Fragment& f, u
 
 template <class S>
 __aicore__ inline void RunReadyActivationTile(const Arguments& args, uint32_t worker, const Fragment& fragment,
-                                              uint32_t fragmentIndex, uint32_t tile, UrmaActivation& epilogue,
+                                              uint32_t fragmentIndex, uint32_t tile, UrmaActivation<S>& epilogue,
                                               Timer& timer, uint32_t workers = 0U)
 {
     const UrmaMegaMoeImpl::BlockJobContext job{worker, workers ? workers : ActivationWorkers<S>()};
@@ -508,7 +543,7 @@ __aicore__ inline void RunActivation(Arguments& args, uint32_t worker, Timer& ti
     PrepareActivationRoutes<S>(args, worker, nextPackRound, earlyPack, timer);
     earlyPack.Close();  // keep the existing blocking steady Pack/scale/activation path
     timer.CoarseBegin(CoarsePhase::Activation);
-    UrmaActivation epilogue;
+    UrmaActivation<S> epilogue;
     // Match main MegaMoE's unclamped SwiGLU. The epilogue default is zero,
     // which clamps every up value to zero and makes the entire FFN zero.
     epilogue.Init({.yGmAddr = reinterpret_cast<GM_ADDR>(args.activation),
@@ -615,10 +650,12 @@ namespace MegaMoeUrma {
 // to M256x128, then reuses dead input space for FP8 data and E8M0 scales.
 // The caller must have consumed real FIX full and must NOT return UB empty
 // until Run() returns (its final activation/scale MTE3 stores are complete).
+template <bool SeparateSigmoid>
 class UbRoutedActivation {
-    using Op = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, false, true, true>;
+    using Op = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, false, true,
+                                                              SeparateSigmoid>;
     using WeightedOp =
-        UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, true, true, true>;
+        UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 256U, 256U, true, true, SeparateSigmoid>;
     static_assert(128U * 1024U + 256U * 32U <= kAiv1PersistentUbBase);
     static constexpr auto offsets =
         UrmaMegaMoeImpl::Detail::BuildActivationMxQuantUbOffsets<bfloat16_t, 256U, 256U, true>();
@@ -666,7 +703,13 @@ private:
             const uint32_t prev = group - a.activationRingGroups;
             const uint32_t reqGmm2 = S::kHidden / kComputeTileN;
             if (ReadGmByPassDCache(ComputeFlag(a.gmm2Done, prev)) < static_cast<int32_t>(reqGmm2)) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+                const auto wait = timer.TraceBegin();
+#endif
                 WaitComputeFlag(a.gmm2Done, prev, reqGmm2);
+#ifdef DEEPEP_MEGAMOE_TIMER
+                timer.TraceEnd(TraceEvent::WaitActivationRing, wait, FragmentTraceMeta(f, group));
+#endif
             }
         }
         const uint64_t ringRow = ActivationRingRow(a, f, group);
@@ -687,8 +730,8 @@ private:
         }
         AscendC::SetCtrlSpr<60, 60>(0);
         op({f.rows, kColumns, 0, 0}, {n, n / 32U, 0, 0, 0, 0}, 0U);
-        // operator() retains the existing SeparateSigmoid FP32 sequence,
-        // BF16 rounding and MX groups. It drains both output DMA planes.
+        // Both FP32 formulas round once to BF16 before MXFP8 quantization.
+        // operator() drains both output DMA planes before publication.
         AscendC::AtomicAdd(ComputeFlag(a.activationDone, group), 1);
         timer.TraceEnd(TraceEvent::ActivationSlice, start, meta);
         timer.End(Phase::Activation);

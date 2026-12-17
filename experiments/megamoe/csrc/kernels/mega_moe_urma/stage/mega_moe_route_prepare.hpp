@@ -570,6 +570,11 @@ __aicore__ inline void PrepareDeviceRoutes(Arguments& a, Timer& timer, PreSyncHo
         const uint32_t worker = LocalWorkerIndex(block, GetSubBlockIdx());
         if (a.config.inputIsBf16 != 0U) {
             QuantizeInputBf16ToMxfp8<S>(a, worker);
+#ifdef DEEPEP_MEGAMOE_TIMER
+            // Q5 creates independent MXFP4 and MXFP8 inputs in this single pass.
+            timer.TraceEnd(TraceEvent::InputQuant, start);
+            start = timer.TraceBegin();
+#endif
         } else if constexpr (S::kSharedBf16) {
             DequantizeInputMxfp8ToBf16<S>(a, worker);
         }
@@ -734,13 +739,18 @@ __aicore__ inline void AcquireRouteSummary(Arguments& a, bool skipRouteInfoFlush
 }
 __aicore__ inline void WaitRouteSummary(Arguments& a, Timer& timer, bool skipRouteInfoFlush = false)
 {
-    const uint64_t start = timer.TraceWaitBegin();
+#ifdef DEEPEP_MEGAMOE_TIMER
+    const uint64_t start = timer.TraceBegin();
+#endif
     while (!RouteSummaryReady(a)) {
         const uint64_t tick = AscendC::GetSystemCycle();
         while (AscendC::GetSystemCycle() - tick < 64U) {
         }
     }
     AcquireRouteSummary(a, skipRouteInfoFlush);
+#ifdef DEEPEP_MEGAMOE_TIMER
+    timer.TraceEnd(TraceEvent::WaitRouteSummary, start);
+#endif
 }
 
 // Called after the existing startup quotas. Pack assignments never change:

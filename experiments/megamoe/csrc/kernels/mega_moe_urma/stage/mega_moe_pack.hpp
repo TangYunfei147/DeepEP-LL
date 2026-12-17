@@ -126,16 +126,17 @@ public:
     {
         if (count == 0U) return;
         using namespace AscendC;
-        const uint32_t h = S::kHidden;
-        const uint32_t scales = h / 32U;
+        constexpr uint32_t tokenBytes = S::kDispatchXBytes;
+        constexpr uint32_t scales = S::kHidden / 32U;
         const uint32_t wireScales = S::kDispatchScaleStride;
+        static_assert(tokenBytes <= kPackTokenCapacity && S::kDispatchScaleStride <= kPackScaleCapacity);
         GlobalTensor<uint8_t> x, xScale, expandedX, expandedScale, selfX, selfScale;
         GlobalTensor<int32_t> routes;
         GlobalTensor<int64_t> inverse;
         GlobalTensor<float> routeWeights;
         routeWeights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(args.weights));
-        x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.x));
-        xScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.xScale));
+        x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(S::kRoutedFp4 ? args.routedQuantX : args.x));
+        xScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(S::kRoutedFp4 ? args.routedQuantXScale : args.xScale));
         expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedX));
         expandedScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedScale));
         selfX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveXOffset));
@@ -202,7 +203,7 @@ public:
                 const uint32_t flat = static_cast<uint32_t>(routeIndices.GetValue(index));
                 const uint64_t tokenRow = flat / S::kTopK;
                 WaitFlag<HardEvent::MTE3_MTE2>(event);
-                DataCopyPad(token, x[tokenRow * h], {1U, h, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+                DataCopyPad(token, x[tokenRow * tokenBytes], {1U, tokenBytes, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
                 DataCopyPad(scale, xScale[tokenRow * scales], {1U, scales, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
                 if (S::kWeightsType) {
                     // Append the selected route's FP32 weight in a padded,
@@ -214,10 +215,10 @@ public:
                 WaitFlag<HardEvent::MTE2_MTE3>(event);
                 if (IsSelfExpandedRow(row, args.config)) {
                     const uint64_t receiveRow = SelfReceiveRow(row, args.config);
-                    DataCopyPad(selfX[receiveRow * h], token, {1U, h, 0U, 0U, 0U});
+                    DataCopyPad(selfX[receiveRow * tokenBytes], token, {1U, tokenBytes, 0U, 0U, 0U});
                     DataCopyPad(selfScale[receiveRow * wireScales], scale, {1U, wireScales, 0U, 0U, 0U});
                 } else {
-                    DataCopyPad(expandedX[row * h], token, {1U, h, 0U, 0U, 0U});
+                    DataCopyPad(expandedX[row * tokenBytes], token, {1U, tokenBytes, 0U, 0U, 0U});
                     DataCopyPad(expandedScale[row * wireScales], scale, {1U, wireScales, 0U, 0U, 0U});
                 }
                 // Byte-exact DMA avoids dirty Scalar cache-line writeback when
@@ -335,7 +336,7 @@ __aicore__ inline void PackOneRound(const Arguments& args, uint32_t round, uint3
                 meta.cv = round;
                 meta.row = chunk.localRow + first - cursor;
                 meta.rows = last - first;
-                meta.bytes = meta.rows * (S::kHidden + S::kHidden / 32U);
+                meta.bytes = meta.rows * (S::kDispatchXBytes + S::kDispatchScaleStride);
                 timer.Begin(Phase::Pack);
                 const uint64_t start = timer.TraceBegin();
                 ExpandRows<S>(args, meta.row, meta.rows);
@@ -378,7 +379,7 @@ public:
         meta_.cv = cv;
         meta_.row = row;
         meta_.rows = rows;
-        meta_.bytes = rows * (S::kHidden + S::kHidden / 32U);
+        meta_.bytes = rows * (S::kDispatchXBytes + S::kDispatchScaleStride);
         pending_ = true;
         // Non-nested trace: this bar contains submission and the previous
         // quota's retirement. Its own ready may be published in a later bar.

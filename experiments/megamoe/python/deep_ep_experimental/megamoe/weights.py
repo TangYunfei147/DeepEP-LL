@@ -35,6 +35,23 @@ def _fp4_cast(weight, fmt):
     )
 
 
+def _unpack_q5_layout(pair, *, first):
+    """Map CANN Q5 planar NZ back to packed ND bytes, before interleaving W1."""
+    import torch
+    import torch_npu
+
+    weight, scale = pair
+    if weight.device.type != "npu" or weight.dtype != torch.uint8 or weight.ndim not in (2, 3):
+        raise ValueError("CANN Q5 weights must be packed uint8 NPU matrices")
+    api._check_fp4_weight_format(weight, "CANN Q5 W1" if first else "CANN Q5 W2", native_fp4=first)
+    # An NZ storage cannot be reshaped directly. The device format conversion
+    # only moves bytes. Each pair of nibbles stays in the original order.
+    raw = torch_npu.npu_format_cast(weight, 2)
+    if raw.dtype != weight.dtype or raw.shape != weight.shape or _format_class(raw) != 2:
+        raise ValueError("Q5 inverse format cast must preserve the packed ND byte shape and dtype")
+    return raw, scale
+
+
 def _expert_group(value):
     """Return a list of (weight, scale) pairs if `value` is a TensorList, else None."""
     sequences = (list, tuple)
@@ -124,7 +141,7 @@ def _normalize_single_entry(pair, shared: bool):
     return w3, s.contiguous()
 
 
-def _prepare_single_expert_record(l1_entry, l2_entry, *, shared: bool, input_layout: str):
+def _prepare_single_expert_record(l1_entry, l2_entry, *, shared: bool, input_layout: str, fp4_dispatch=False):
     """Build per-expert layouts:
     Returns dict mapping mode -> ((w1, s1), (w2, s2)):
       - 'tiled': MTE optimized layout (tiled FP4 NZ + blocked scales, or A8W8/shared layout)
@@ -134,10 +151,24 @@ def _prepare_single_expert_record(l1_entry, l2_entry, *, shared: bool, input_lay
     import torch
     import torch_npu
 
+    if input_layout == "cann_q5":
+        if not fp4_dispatch or shared:
+            raise ValueError("cann_q5 is a routed MXFP4 weight layout")
+        l1_entry = _unpack_q5_layout(l1_entry, first=True)
+        l2_entry = _unpack_q5_layout(l2_entry, first=False)
+        input_layout = "nd"
     w1, s1 = _normalize_single_entry(l1_entry, shared)
     w2, s2 = _normalize_single_entry(l2_entry, shared)
     if w1.dtype != w2.dtype:
         raise TypeError("L1 and L2 expert weights must have the same dtype")
+    if fp4_dispatch:
+        if input_layout != "nd" or _format_class(w1) != 2 or _format_class(w2) != 2:
+            raise ValueError("Prepare Q5/Q2 TensorList from raw ND weights")
+        # Own one layout for all calls. A Q5 plan never falls back to MTE.
+        pair = api.transform_weights_for_mega_moe(
+            (w1.clone(), s1), (w2.clone(), s2), shared=shared, layout="urma_q5"
+        )
+        return {"tiled": pair, "fused": pair, "planar": pair}
     if w1.dtype == torch.bfloat16:
         pair = ((w1, None), (w2, None))
         return {"tiled": pair, "fused": pair, "planar": pair}
@@ -213,13 +244,18 @@ def _prepare_single_expert_record(l1_entry, l2_entry, *, shared: bool, input_lay
 class PreparedWeights:
     """Owns prepared expert weights (TensorList or continuous) and pre-uploaded [4, E] device pointer tables."""
 
-    def __init__(self, l1_weights, l2_weights, *, shared: bool = False, input_layout: str = "nd"):
+    def __init__(
+        self, l1_weights, l2_weights, *, shared: bool = False, input_layout: str = "nd", fp4_dispatch: bool = False
+    ):
         import torch
 
         g1, g2 = _expert_group(l1_weights), _expert_group(l2_weights)
         if (g1 is None) != (g2 is None):
             raise ValueError("Both L1 and L2 must be TensorLists or both must be continuous tensors")
         self.shared = bool(shared)
+        self.fp4_dispatch = bool(fp4_dispatch)
+        if input_layout != "nd" and not (input_layout == "cann_q5" and self.fp4_dispatch and not self.shared):
+            raise ValueError("Use input_layout='nd' or 'cann_q5' for Q5 routed experts")
         self.list_mode = g1 is not None
 
         if self.list_mode:
@@ -232,12 +268,15 @@ class PreparedWeights:
             _outside_capture(self._device)
             self._lock = RLock()
             self._records = [
-                _prepare_single_expert_record(e1, e2, shared=self.shared, input_layout=input_layout)
+                _prepare_single_expert_record(
+                    e1, e2, shared=self.shared, input_layout=input_layout, fp4_dispatch=self.fp4_dispatch
+                )
                 for e1, e2 in zip(g1, g2)
             ]
             self.count = len(self._records)
             self.tiled = (
                 not self.shared
+                and not self.fp4_dispatch
                 and self._records[0]["tiled"][0][0].dtype == torch.uint8
                 and self._records[0]["tiled"][1][0].shape[1] % 256 == 0
             )
@@ -252,7 +291,12 @@ class PreparedWeights:
             self._device = first_w.device
             _outside_capture(self._device)
             self._lock = RLock()
-            tl1, tl2 = api.transform_weights_for_mega_moe(l1_weights, l2_weights, shared=self.shared)
+            if input_layout == "cann_q5":
+                l1_weights = _unpack_q5_layout(l1_weights, first=True)
+                l2_weights = _unpack_q5_layout(l2_weights, first=False)
+            tl1, tl2 = api.transform_weights_for_mega_moe(
+                l1_weights, l2_weights, shared=self.shared, layout="urma_q5" if self.fp4_dispatch else "auto"
+            )
             self._continuous = (tl1, tl2)
             w1 = tl1[0]
             self.count = 1 if w1.ndim == 2 else w1.shape[0]
@@ -327,7 +371,9 @@ class PreparedWeights:
         for idx, e1, e2 in zip(indices, g1, g2):
             if not (0 <= idx < self.count):
                 raise ValueError(f"Expert index {idx} out of range [0, {self.count})")
-            self._records[idx] = _prepare_single_expert_record(e1, e2, shared=self.shared, input_layout=input_layout)
+            self._records[idx] = _prepare_single_expert_record(
+                e1, e2, shared=self.shared, input_layout=input_layout, fp4_dispatch=self.fp4_dispatch
+            )
         self._publish_tables()
         self._remember_storage()
 
@@ -337,6 +383,8 @@ class PreparedWeights:
         if not self.list_mode:
             tl1, tl2 = self._continuous
             if isinstance(tl1, api._RoutedWeightPair):
+                if self.fp4_dispatch:
+                    return tl1.select(True), tl2.select(True), None
                 if mode == "tiled" and tl1.tiled:
                     return tl1.select(True), tl2.select(True), None
                 stream = api.npu_api().current_stream(self._device)
@@ -359,5 +407,14 @@ def prepare_weights_for_mega_moe(
     *,
     shared: bool = False,
     input_layout: str = "nd",
+    fp4_dispatch: bool = False,
 ) -> PreparedWeights:
-    return PreparedWeights(l1_weights, l2_weights, shared=shared, input_layout=input_layout)
+    """Prepare raw ND or CANN Q5 weights outside the forward.
+
+    For the Q5/Q2 path set fp4_dispatch=True. Routed inputs can be planar
+    packed ND pairs or input_layout='cann_q5' pairs with FRACTAL_NZ W1
+    and FRACTAL_NZ_C0_32 W2. Shared inputs are always E4M3FN ND.
+    """
+    return PreparedWeights(
+        l1_weights, l2_weights, shared=shared, input_layout=input_layout, fp4_dispatch=fp4_dispatch
+    )

@@ -76,6 +76,21 @@ __aicore__ inline void RunProfiledCompute(const Arguments& args, uint32_t block,
 }
 
 template <class S>
+__aicore__ inline void FinishPrimaryQp(const Arguments& a, uint32_t block, Timer& timer)
+{
+#ifdef DEEPEP_MEGAMOE_TIMER
+    const uint64_t start = timer.TraceBegin();
+#endif
+    DirectUrmaQuiet(a, block);
+#ifdef DEEPEP_MEGAMOE_TIMER
+    TraceMeta complete;
+    complete.peer = PeerForOwner(a.config.rank, block);
+    timer.TraceEnd(TraceEvent::CombineSendComplete, start, complete);
+    timer.MarkSendComplete(Phase::Combine);
+#endif
+}
+
+template <class S>
 __aicore__ inline void ProcessRouted(Arguments& args)
 {
     Timer timer;
@@ -140,7 +155,7 @@ __aicore__ inline void ProcessRouted(Arguments& args)
             PipeBarrier<PIPE_ALL>();
         }
         if (GetSubBlockIdx() == 1U && block < communicationWorkers) {
-            DirectUrmaQuiet(args, block);
+            FinishPrimaryQp<S>(args, block, timer);
         }
     }
     // A local MIX join, not a rank barrier: every reducer, peer owner and AIC
@@ -268,7 +283,7 @@ __aicore__ inline void ProcessShared(Arguments& a)
                 while (GetSystemCycle() - t < 200U) {
                 }
             }
-            DirectUrmaQuiet(a, block);
+            FinishPrimaryQp<S>(a, block, timer);
         }
     }
     // SharedAdd is now fused into ReduceGeneric<S, true>; one final local join suffices.

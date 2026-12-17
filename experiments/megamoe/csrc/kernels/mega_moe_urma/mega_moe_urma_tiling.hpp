@@ -147,7 +147,11 @@ enum class TraceEvent : uint32_t {
     RoutePrepare,
     RouteSummary,
     WaitRouteSummary,
-    DispatchReceiveComplete
+    DispatchReceiveComplete,
+    InputQuant,
+    WaitActivationRing,
+    WaitGmm2Ring,
+    WaitSharedActivation
 };
 
 struct TraceMeta {
@@ -276,6 +280,7 @@ struct Config {
     uint32_t routeSegmentCount, routeLinkCount;
     uint32_t cubeCores = kAic;
     uint32_t vectorCores = 2U * kAic;
+    uint32_t fp4Dispatch = 0U;
     uint32_t inputIsBf16 = 0U;
     uint32_t sharedMode = 0U;  // 0: FP8 ND, 1: BF16 ND, 2: FP8 NZ
     uint32_t isPerExpertWeightTensor = 0U;
@@ -341,6 +346,8 @@ struct Arguments {
     uint64_t gmmIssued;             // per-AIC monotonic routed output submission count
     uint64_t expertRoutes;          // int32 [384, sourceRowCapacity], one owner per expert
     uint64_t rawBf16X;              // BF16 [BS, H] input (original x when inputIsBf16, or dequantized for BF16 shared)
+    uint64_t routedQuantX;          // Q5 E2M1 [maxTokens, H/2] in packed bytes
+    uint64_t routedQuantXScale;     // Q5 E8M0 [maxTokens, H/32], independent of shared Q2
     uint64_t quantX;                // workspace FP8 E4M3 [maxTokens, H] for on-the-fly quantization
     uint64_t quantXScale;           // workspace E8M0 [maxTokens, H/32] for on-the-fly quantization
     uint64_t directUrmaChannels;    // device ChannelHandle table[world] for widest UBC_CTP plane

@@ -198,17 +198,19 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
-           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate)
+           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool fp4_dispatch)
     : backend_name_(backend), ffts_(ffts)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
+    TORCH_CHECK(!fp4_dispatch || (backend == "urma" && is_a8w4 && !route_weight_before_quant),
+                "MXFP4 dispatch requires URMA, packed FP4 weights and post-GMM2 routing");
     CheckTensor(example, 2, "plan input");
     if (backend == "urma") {
         TORCH_CHECK(local_rank == -1, "URMA does not support local compute replay");
         urma_plan_ =
             std::make_unique<UrmaPlan>(example, example.size(0), intermediate, topk, experts, world, max_tokens,
                                        shared_experts, shared_intermediate, ffts, symmetric_address, symmetric_bytes,
-                                       route_weight_before_quant, variable_token_counts, workspace_hint);
+                                       route_weight_before_quant, variable_token_counts, workspace_hint, fp4_dispatch);
         workspace_ = urma_plan_->workspace_tensor();
         return;
     }
@@ -296,11 +298,12 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 }
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    bool require_optimized, const std::string& backend, bool route_weight_before_quant)
+                    bool require_optimized, const std::string& backend, bool route_weight_before_quant, bool fp4_dispatch)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
+    TORCH_CHECK(!fp4_dispatch || backend == "urma", "MXFP4 dispatch requires URMA");
     if (backend == "urma") {
-        return urma_buffer_size(world, experts, tokens, topk, hidden, route_weight_before_quant);
+        return urma_buffer_size(world, experts, tokens, topk, hidden, route_weight_before_quant, fp4_dispatch);
     }
     const auto legacy_bytes = LegacyBufferSize(world, experts, tokens, topk, hidden);
     const auto limit = Session::kMegaMoeCapacityLimit;
@@ -316,14 +319,16 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant, bool variable_token_counts, bool include_urma,
-                            int64_t shared_intermediate, bool include_mte)
+                            int64_t shared_intermediate, bool include_mte, bool fp4_dispatch)
 {
     const PlatformInfo platform = GetPlatformInfo();
+    TORCH_CHECK(!fp4_dispatch || (include_urma && is_a8w4 && !route_weight_before_quant && shared_experts == 1),
+                "Invalid Q5/Q2 workspace request");
     int64_t max_bytes = 0;
     const bool mte_supported = hidden >= 1024 && hidden <= 8192 && hidden % 64 == 0 && intermediate >= 256 &&
                                intermediate <= 4096 && intermediate % 128 == 0 && shared_experts >= 0 &&
                                shared_experts <= 8 && max_tokens <= 65536;
-    if (include_mte && mte_supported) {
+    if (!fp4_dispatch && include_mte && mte_supported) {
         MegaMoeTilingData tiling = MakeTiling(max_tokens, hidden, intermediate * 2, topk, experts, world, max_tokens,
                                               is_a8w4, shared_experts, platform);
         tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
@@ -340,11 +345,11 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
         max_bytes = std::max(max_bytes, mte_ws + reserve);
     }
     if (include_urma &&
-        urma_shape_supported(world, experts, max_tokens, topk, hidden, intermediate, is_a8w4, shared_experts)) {
+        urma_shape_supported(world, experts, max_tokens, topk, hidden, intermediate, is_a8w4, shared_experts, fp4_dispatch)) {
         max_bytes =
             std::max(max_bytes, urma_workspace_bytes(world, intermediate, topk, max_tokens, hidden, shared_experts,
                                                      shared_intermediate, experts, route_weight_before_quant, platform,
-                                                     is_pod_direct_urma_machine(world, ranks_per_node)));
+                                                     is_pod_direct_urma_machine(world, ranks_per_node), fp4_dispatch));
     }
     return max_bytes;
 }

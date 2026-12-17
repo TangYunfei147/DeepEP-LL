@@ -14,16 +14,16 @@
 namespace deepep::megamoe {
 
 bool urma_shape_supported(int64_t world, int64_t local_experts, int64_t max_tokens, int64_t topk, int64_t hidden,
-                          int64_t intermediate, bool is_a8w4, int64_t shared_experts);
+                          int64_t intermediate, bool is_a8w4, int64_t shared_experts, bool fp4_dispatch = false);
 
 int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_tokens, int64_t topk, int64_t hidden,
-                         bool route_weight_before_quant);
+                         bool route_weight_before_quant, bool fp4_dispatch = false);
 
 bool is_pod_direct_urma_machine(int64_t world = 0, int64_t ranks_per_node = 0);
 
 int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, int64_t max_tokens, int64_t hidden,
                              int64_t shared_experts, int64_t shared_intermediate, int64_t local_experts,
-                             bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma);
+                             bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma, bool fp4_dispatch = false);
 
 torch::Tensor allocate_urma_timer(const torch::Tensor& example);
 
@@ -32,7 +32,7 @@ public:
     UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int64_t topk, int64_t local_experts,
              int64_t world, int64_t max_tokens, int64_t shared_experts, int64_t shared_intermediate, uint64_t ffts,
              uint64_t symmetric_address, int64_t symmetric_bytes, bool route_weight_before_quant,
-             bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint);
+             bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, bool fp4_dispatch = false);
     ~UrmaPlan();
     UrmaPlan(const UrmaPlan&) = delete;
     UrmaPlan& operator=(const UrmaPlan&) = delete;
@@ -81,6 +81,7 @@ private:
     int64_t rank_ = 0;
     uint32_t topk_weights_type_ = 0;
     bool variable_token_counts_ = false;
+    bool fp4_dispatch_ = false;
     bool direct_urma_acquired_ = false;
 };
 

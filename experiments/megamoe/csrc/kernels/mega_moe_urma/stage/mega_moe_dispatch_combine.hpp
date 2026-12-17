@@ -39,7 +39,7 @@ struct DirectReorderWork {
     const Arguments& a;
     PackBatch<S>& pack;
     uint32_t core;
-    UbRoutedActivation& activation;
+    UbRoutedActivation<!S::kRoutedFp4>& activation;
     bool hasPending = false;
     uint32_t pendingFragment = 0U;
     uint32_t pendingSlot = 0U;
@@ -60,7 +60,7 @@ struct DirectReorderWork {
     __aicore__ inline void Activate(const RoutedCompletionItem& item, TimerT& timer)
     {
         FlushPending();
-        activation.Run<S>(a, item.fragment, item.group, item.tile, timer);
+        activation.template Run<S>(a, item.fragment, item.group, item.tile, timer);
     }
     __aicore__ inline void Before()
     {
@@ -181,9 +181,10 @@ public:
                 ? RouteMin(8U, DispatchBatchLimit(dispatchSteps_, dispatchCount_ - nextDispatch_, unrestricted))
                 : 1U;
         uint32_t count = 1U, rows = c.rows;
+        constexpr uint32_t tokenBytes = S::kDispatchXBytes;
         while (count < target && (nextDispatch_ + count) < dispatchCount_ && OwnsDispatchIdx(nextDispatch_ + count)) {
             const auto next = RuntimeSendChunk<S>(a_, peer_, nextDispatch_ + count);
-            if (!AdjacentChunks(c, rows, count, next) || uint64_t(rows + next.rows) * S::kHidden > kMaxPutBytes ||
+            if (!AdjacentChunks(c, rows, count, next) || uint64_t(rows + next.rows) * tokenBytes > kMaxPutBytes ||
                 ReadGmByPassDCache(PackReadyFlag(a_, peer_, next.cv)) < static_cast<int32_t>(next.rows))
                 break;
             rows += next.rows;
@@ -192,13 +193,13 @@ public:
         timer_.CoarseBegin(CoarsePhase::Dispatch);
         timer_.Begin(Phase::Dispatch);
         auto m = CooperativeChunkMeta(c, 0U, rows);
-        m.bytes = uint64_t(rows) * S::kHidden;
+        m.bytes = uint64_t(rows) * tokenBytes;
         const uint32_t scales = S::kDispatchScaleStride;
         if (useDirectUrma_) {
             // 3 WQEs total: Put X + Put Scale + 1 contiguous multi-CV fenced+CQE Publish WQE.
             lane_.EnsureSpace(3U, 1U);
             auto start = timer_.TraceBegin();
-            lane_.WriteWqe(a_.config.receiveXOffset + c.remoteRow * S::kHidden, a_.expandedX + c.localRow * S::kHidden,
+            lane_.WriteWqe(a_.config.receiveXOffset + c.remoteRow * tokenBytes, a_.expandedX + c.localRow * tokenBytes,
                            static_cast<uint32_t>(m.bytes), false, false);
             timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
             m.bytes = uint64_t(rows) * scales;
@@ -216,8 +217,8 @@ public:
             timer_.TraceEnd(TraceEvent::DispatchPublish, start, m);
         } else {
             auto start = timer_.TraceBegin();
-            Put(symmetric, a_.config.receiveXOffset + c.remoteRow * S::kHidden,
-                reinterpret_cast<__gm__ uint8_t*>(a_.expandedX + c.localRow * S::kHidden),
+            Put(symmetric, a_.config.receiveXOffset + c.remoteRow * tokenBytes,
+                reinterpret_cast<__gm__ uint8_t*>(a_.expandedX + c.localRow * tokenBytes),
                 static_cast<uint32_t>(m.bytes), peer_);
             timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
             m.bytes = uint64_t(rows) * scales;
@@ -235,7 +236,7 @@ public:
                                peer_, a_.config.epoch);
             timer_.TraceEnd(TraceEvent::DispatchPublish, start, m);
         }
-        timer_.End(Phase::Dispatch, uint64_t(rows) * (S::kHidden + scales), true);
+        timer_.End(Phase::Dispatch, uint64_t(rows) * (tokenBytes + scales), true);
         nextDispatch_ += count;
         AdvanceDispatchToOwned();
         ++dispatchSteps_;
@@ -277,6 +278,13 @@ public:
                 }
                 PollSlotCompletions();
                 if (lane_.completed == lane_.completions) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+                    // The secondary QP is drained here, before notifying the primary.
+                    TraceMeta complete;
+                    complete.peer = peer_;
+                    timer_.TraceEnd(TraceEvent::CombineSendComplete, timer_.TraceBegin(), complete);
+                    timer_.MarkSendComplete(Phase::Combine);
+#endif
                     while (slotPendingMask_ != 0U) {
                         uint32_t slot = 0U;
                         while (((slotPendingMask_ >> slot) & 1U) == 0U) ++slot;
@@ -320,13 +328,8 @@ public:
     __aicore__ inline void FinishRouted(SharedIncoming<S>& incoming)
     {
         if (!active_ || secondary_) return;
-        const uint64_t start = timer_.TraceBegin();
         incoming.dispatch.Poll();  // Final nonblocking receive observation; quiet is deferred to kernel epilogue.
-        TraceMeta m;
-        m.peer = peer_;
-        timer_.TraceEnd(TraceEvent::CombineSendComplete, start, m);
         timer_.CoarseEnd(CoarsePhase::Combine);
-        if (receives_) timer_.MarkSendComplete(Phase::Combine);
         FinishCombinePeer<S>(a_, core_, incoming.peer, incoming.self);
     }
 
@@ -377,7 +380,19 @@ private:
             }
         }
         if (!secondary_) {
-            dispatchObserver_.template Arm<S>(a_, peer_, r->incoming[peer_][S::kLocalExperts]);
+#ifdef DEEPEP_MEGAMOE_TIMER
+            // A single last-CV flag cannot establish receive completion across QPs.
+            // Reuse the send partition to find the last CV on the other lane.
+            uint32_t otherTailPlusOne = 0U;
+            if (multiQp_ && receives_ != 0U && timer_.DiagnosticEnabled()) {
+                const bool lastOnPrimary = OwnsDispatchIdx(receives_ - 1U);
+                otherTailPlusOne = receives_ - 1U;
+                while (otherTailPlusOne && OwnsDispatchIdx(otherTailPlusOne - 1U) == lastOnPrimary) {
+                    --otherTailPlusOne;
+                }
+            }
+            dispatchObserver_.template Arm<S>(a_, peer_, r->incoming[peer_][S::kLocalExperts], otherTailPlusOne);
+#endif
             selfBegin_ = r->recvCvBase[a_.config.rank];
             selfCount_ = r->recvCvBase[a_.config.rank + 1U] - selfBegin_;
             selfRemaining_ = 0U;
@@ -526,7 +541,7 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
     CooperativePeer<S> peer(a, core, timer, incoming.dispatch);
     SharedActivationState<S> shared(a, core, timer);
     if (!peer.Active()) timer.CoarseBegin(CoarsePhase::Activation);
-    UbRoutedActivation activation;
+    UbRoutedActivation<!S::kRoutedFp4> activation;
     activation.template Init<S>(a);
     const uint32_t comm = CommunicationWorkers<S>();
     const bool multiQp = UseMultiQp<S>(a);

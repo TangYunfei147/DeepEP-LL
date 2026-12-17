@@ -410,8 +410,15 @@ __aicore__ inline void RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
                 addr.aScaleGlobal = nullptr;
             }
             addr.gmm2OutGlobal = reinterpret_cast<GM_ADDR>(a.sharedOutput + f.rowBegin * S::kHidden * 2);
-            if constexpr (g_coreType == AIC)
+            if constexpr (g_coreType == AIC) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+                const auto start = timer.TraceBegin();
+#endif
                 WaitComputeFlag(a.sharedActivationDone, group, (a.sharedIntermediate / 256) * ((f.rows + 127) / 128));
+#ifdef DEEPEP_MEGAMOE_TIMER
+                timer.TraceEnd(TraceEvent::WaitSharedActivation, start, FragmentTraceMeta(f, group));
+#endif
+            }
         }
         gmm.UpdateProblem(config, addr);
         gmm.Begin();
@@ -543,8 +550,8 @@ public:
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
                 }
             } else {
-                using HighUbActivation = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, 64U,
-                                                                                         256U, false, false, true>;
+                using HighUbActivation = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<
+                    fp8_e4m3fn_t, bfloat16_t, 64U, 256U, false, false, !S::kRoutedFp4>;
                 constexpr uint32_t planeBytes = 64U * 256U * 2U;
                 static_assert(highUb + 2U * planeBytes <= kAiv1PersistentUbBase);
                 HighUbActivation op;
@@ -619,7 +626,7 @@ __aicore__ inline void RunActivationShared(Arguments& args, uint32_t worker, Tim
     PrepareActivationRoutes<S>(args, worker, nextPackRound, pack, timer);
     timer.CoarseBegin(CoarsePhase::Activation);
     SharedActivationState<S> shared(args, worker + communicationWorkers, timer);
-    UrmaActivation epilogue;
+    UrmaActivation<S> epilogue;
     // Match main MegaMoE's unclamped SwiGLU. The epilogue default is zero,
     // which clamps every up value to zero and makes the entire FFN zero.
     epilogue.Init({.yGmAddr = reinterpret_cast<GM_ADDR>(args.activation),

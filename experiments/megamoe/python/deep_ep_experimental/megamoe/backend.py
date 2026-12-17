@@ -10,6 +10,7 @@ import os
 
 # Maximum per-rank BS supported by URMA symmetric layouts.
 URMA_MAX_BS: int = 16384
+MIXED_MMA = "fp4xfp4_fp8xfp4"
 
 
 def get_backend_override() -> str | None:
@@ -64,7 +65,7 @@ def urma_config_supported(
 ) -> bool:
     if not hasattr(ext, "urma_shape_supported"):
         return False
-    if mma_type != "fp8xfp4":
+    if mma_type not in ("fp8xfp4", MIXED_MMA):
         return False
     if num_experts % world != 0:
         return False
@@ -78,6 +79,7 @@ def urma_config_supported(
             intermediate,
             True,
             num_shared_experts,
+            **({"fp4_dispatch": True} if mma_type == MIXED_MMA else {}),
         )
     )
 
@@ -120,6 +122,14 @@ def select_session_backend(
 ) -> str:
     """Decide whether SymmBuffer initializes a URMA-capable session ('urma') or pure MTE ('mte')."""
     override = get_backend_override()
+    if mma_type == MIXED_MMA:
+        if override == "mte" or not _board_supports_udma():
+            raise ValueError("MXFP4 dispatch requires a URMA session and a UDMA-capable board")
+        if not urma_config_supported(
+            ext, world, num_experts, max_tokens, topk, hidden, intermediate, mma_type, num_shared_experts
+        ):
+            raise ValueError("URMA does not support this MXFP4 dispatch configuration")
+        return "urma"
     if override == "mte":
         return "mte"
     if not urma_config_supported(
@@ -154,6 +164,15 @@ def select_call_backend(
     compute_replay: bool = False,
 ) -> str:
     """Select 'urma' or 'mte' for a specific BS/call, falling back to 'mte' when unsupported."""
+    if getattr(sym_buffer, "mma_type", None) == MIXED_MMA:
+        if not getattr(sym_buffer, "_urma_capable", False) or compute_replay or get_backend_override() == "mte":
+            raise ValueError("MXFP4 dispatch requires a full URMA forward")
+        if shared_dtype is not None:
+            import torch
+
+            if shared_dtype != torch.float8_e4m3fn:
+                raise TypeError("MXFP4 dispatch requires FP8 E4M3FN shared weights")
+        return "urma"
     if not getattr(sym_buffer, "_urma_capable", False):
         return "mte"
     if compute_replay:

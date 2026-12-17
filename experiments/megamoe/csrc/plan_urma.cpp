@@ -26,6 +26,17 @@ namespace {
 using MegaMoeUrma::Config;
 constexpr uint64_t kAlignment = 512;
 
+PlatformInfo UrmaLaunchPlatform(PlatformInfo platform)
+{
+    if (const char* limit = std::getenv("DEEPEP_MEGAMOE_URMA_AIC")) {
+        TORCH_CHECK(std::string(limit) == "28" && platform.aic >= 28 && platform.aiv >= 56,
+                    "Only the 28/56 URMA core limit is supported");
+        platform.aic = 28;
+        platform.aiv = 56;
+    }
+    return platform;
+}
+
 constexpr uint64_t Align(uint64_t bytes, uint64_t alignment = kAlignment)
 {
     return (bytes + alignment - 1U) / alignment * alignment;
@@ -45,7 +56,7 @@ uint32_t SelectCv(int64_t world, int64_t bs, bool variable_token_counts)
 }
 
 Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidden, int64_t max_recv_rows,
-                  int64_t cv_rows, uint32_t topk_weights_type)
+                  int64_t cv_rows, uint32_t topk_weights_type, bool fp4_dispatch)
 {
     TORCH_CHECK((world == 4 || world == 8 || world == 16) && max_tokens > 0 &&
                     max_tokens <= MegaMoeUrma::kMaxTokensPerRank && topk >= 1 && topk <= 8 && hidden >= 256 &&
@@ -59,12 +70,14 @@ Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidde
     config.topk = static_cast<uint32_t>(topk);
     config.cvRows = static_cast<uint32_t>(cv_rows);
     config.topkWeightsType = topk_weights_type;
+    config.fp4Dispatch = fp4_dispatch;
+    TORCH_CHECK(!fp4_dispatch || !topk_weights_type, "Q5 routing is applied after GMM2");
     config.dispatchScaleStride = topk_weights_type ? AlignUp<uint32_t>(static_cast<uint32_t>(hidden / 32), 32U) + 32U
                                                    : static_cast<uint32_t>(hidden / 32);
     config.maxPeerChunks = static_cast<uint32_t>((max_tokens * topk + cv_rows - 1) / cv_rows);
     config.sourceRowCapacity = static_cast<uint64_t>(max_tokens) * topk;
     config.receiveXOffset = 0;
-    config.receiveScaleOffset = Align(static_cast<uint64_t>(max_recv_rows) * hidden);
+    config.receiveScaleOffset = Align(static_cast<uint64_t>(max_recv_rows) * (fp4_dispatch ? hidden / 2 : hidden));
     config.returnYOffset =
         Align(config.receiveScaleOffset + static_cast<uint64_t>(max_recv_rows) * config.dispatchScaleStride);
     config.dispatchReadyOffset = Align(config.returnYOffset + static_cast<uint64_t>(max_tokens) * topk * hidden * 2);
@@ -90,12 +103,12 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
                                   int64_t world, int64_t rank, int64_t intermediate, int64_t topk, int64_t max_tokens,
                                   int64_t hidden, int64_t shared_experts, int64_t shared_intermediate,
                                   int64_t local_experts, uint32_t topk_weights_type, const PlatformInfo& platform,
-                                  bool use_direct_urma)
+                                  bool use_direct_urma, bool fp4_dispatch)
 {
     const int64_t workspace_cv = world == 16 ? 128 : 256;
     const int64_t max_recv_rows = world * max_tokens * topk;
     const int64_t num_experts = world * local_experts;
-    const Config layout = UrmaLayout(world, max_tokens, topk, hidden, max_recv_rows, workspace_cv, topk_weights_type);
+    const Config layout = UrmaLayout(world, max_tokens, topk, hidden, max_recv_rows, workspace_cv, topk_weights_type, fp4_dispatch);
     const uint64_t expanded_rows = static_cast<uint64_t>(max_tokens) * topk;
     const uint64_t groups = MegaMoeUrma::RouteGroupCapacity(max_recv_rows, static_cast<uint32_t>(local_experts));
     constexpr uint32_t kActRingGroups = 64U;
@@ -143,7 +156,11 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     } else {
         args.gmm2SlotFree = 0;
     }
-    reserve_reusable(args.expandedX, expanded_rows * static_cast<uint64_t>(hidden));
+    reserve_reusable(args.expandedX, expanded_rows * (fp4_dispatch ? hidden / 2 : hidden));
+    if (fp4_dispatch) {
+        reserve_reusable(args.routedQuantX, static_cast<uint64_t>(max_tokens) * (hidden / 2));
+        reserve_reusable(args.routedQuantXScale, static_cast<uint64_t>(max_tokens) * (hidden / 32));
+    }
     reserve_reusable(args.expandedScale, expanded_rows * layout.dispatchScaleStride);
     reserve_reusable(args.expertRoutes, static_cast<uint64_t>(num_experts) * expanded_rows * sizeof(int32_t));
     if (shared_experts > 0) {
@@ -225,9 +242,10 @@ int64_t DefaultReservedSharedIntermediate(int64_t intermediate, int64_t shared_i
 }  // namespace
 
 bool urma_shape_supported(int64_t world, int64_t local_experts, int64_t max_tokens, int64_t topk, int64_t hidden,
-                          int64_t intermediate, bool is_a8w4, int64_t shared_experts)
+                          int64_t intermediate, bool is_a8w4, int64_t shared_experts, bool fp4_dispatch)
 {
     if (!is_a8w4) return false;
+    if (fp4_dispatch && shared_experts != 1) return false;
     if (world != 4 && world != 8 && world != 16) return false;
     if (max_tokens < 1 || max_tokens > static_cast<int64_t>(MegaMoeUrma::kMaxTokensPerRank)) return false;
     if (topk < 1 || topk > 8) return false;
@@ -242,7 +260,7 @@ bool urma_shape_supported(int64_t world, int64_t local_experts, int64_t max_toke
 }
 
 int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_tokens, int64_t topk, int64_t hidden,
-                         bool route_weight_before_quant)
+                         bool route_weight_before_quant, bool fp4_dispatch)
 {
     TORCH_CHECK((world == 4 || world == 8 || world == 16) && max_tokens >= 1 &&
                     max_tokens <= static_cast<int64_t>(MegaMoeUrma::kMaxTokensPerRank) && topk >= 1 && topk <= 8,
@@ -252,7 +270,7 @@ int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_token
                 "Invalid URMA expert count");
     const uint32_t weights_type = route_weight_before_quant ? 1U : 0U;
     return static_cast<int64_t>(
-        UrmaLayout(world, max_tokens, topk, hidden, world * max_tokens * topk, 128, weights_type).symmetricBytes);
+        UrmaLayout(world, max_tokens, topk, hidden, world * max_tokens * topk, 128, weights_type, fp4_dispatch).symmetricBytes);
 }
 
 bool is_pod_direct_urma_machine(int64_t world, int64_t ranks_per_node)
@@ -275,7 +293,7 @@ bool is_pod_direct_urma_machine(int64_t world, int64_t ranks_per_node)
 
 int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, int64_t max_tokens, int64_t hidden,
                              int64_t shared_experts, int64_t shared_intermediate, int64_t local_experts,
-                             bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma)
+                             bool route_weight_before_quant, const PlatformInfo& platform, bool use_direct_urma, bool fp4_dispatch)
 {
     MegaMoeUrma::Arguments dummy{};
     uint64_t bf16_x = 0;
@@ -283,7 +301,7 @@ int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, 
         shared_experts > 0 ? DefaultReservedSharedIntermediate(intermediate, shared_intermediate) : 0;
     const uint64_t bytes = BuildUrmaWorkspaceLayout(dummy, bf16_x, 0, world, 0, intermediate, topk, max_tokens, hidden,
                                                     shared_experts, reserved_si, local_experts,
-                                                    route_weight_before_quant ? 1U : 0U, platform, use_direct_urma);
+                                                    route_weight_before_quant ? 1U : 0U, platform, use_direct_urma, fp4_dispatch);
     TORCH_CHECK(bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()), "URMA workspace size overflow");
     return static_cast<int64_t>(bytes);
 }
@@ -294,7 +312,7 @@ torch::Tensor allocate_urma_timer(const torch::Tensor& example)
     TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before allocating timer");
 #endif
     CheckTensor(example, 2, "timer example");
-    const uint32_t aic = GetPlatformInfo().aic;
+    const uint32_t aic = UrmaLaunchPlatform(GetPlatformInfo()).aic;
     const int64_t elements = int64_t{MegaMoeUrma::TimerCores(aic)} *
                                  (MegaMoeUrma::kTraceHeaderElements +
                                   int64_t{MegaMoeUrma::kTraceMaxCapacity} * MegaMoeUrma::kTraceRecordElements) +
@@ -305,7 +323,7 @@ torch::Tensor allocate_urma_timer(const torch::Tensor& example)
 UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int64_t topk, int64_t local_experts,
                    int64_t world, int64_t max_tokens, int64_t shared_experts, int64_t shared_intermediate,
                    uint64_t ffts, uint64_t symmetric_address, int64_t symmetric_bytes, bool route_weight_before_quant,
-                   bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint)
+                   bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, bool fp4_dispatch)
     : ffts_(ffts),
       symmetric_address_(symmetric_address),
       bs_(bs),
@@ -319,19 +337,23 @@ UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int6
       max_tokens_(max_tokens),
       shared_experts_(shared_experts),
       topk_weights_type_(route_weight_before_quant ? 1U : 0U),
-      variable_token_counts_(variable_token_counts)
+      variable_token_counts_(variable_token_counts),
+      fp4_dispatch_(fp4_dispatch)
 {
     CheckTensor(example, 2, "plan input");
     TORCH_CHECK(bs > 0 && bs <= max_tokens, "URMA BS outside allocated capacity");
     TORCH_CHECK(
-        urma_shape_supported(world, local_experts, max_tokens, topk, hidden_, intermediate, true, shared_experts),
+        urma_shape_supported(world, local_experts, max_tokens, topk, hidden_, intermediate, true, shared_experts, fp4_dispatch_),
         "Unsupported URMA plan configuration");
     const int64_t required =
-        urma_buffer_size(world, local_experts, max_tokens, topk, hidden_, route_weight_before_quant);
+        urma_buffer_size(world, local_experts, max_tokens, topk, hidden_, route_weight_before_quant, fp4_dispatch_);
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "URMA symmetric buffer needs ", required,
                 " bytes, got ", symmetric_bytes);
 
     platform_ = GetPlatformInfo();
+    const uint32_t physical_aic = platform_.aic;
+    const uint32_t physical_aiv = platform_.aiv;
+    platform_ = UrmaLaunchPlatform(platform_);
     const uint32_t min_aic = std::max<uint32_t>(static_cast<uint32_t>(world) + 1U, MegaMoeUrma::kMinAic);
     TORCH_CHECK(platform_.aic >= min_aic && platform_.aic <= MegaMoeUrma::kMaxAic &&
                     platform_.aiv == 2U * platform_.aic && platform_.ub >= MegaMoeUrma::kRequiredUbBytes,
@@ -353,9 +375,16 @@ UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int6
                                                           symmetric_address_, static_cast<uint64_t>(symmetric_bytes));
     direct_urma_acquired_ = true;
     try {
+        TORCH_CHECK(!fp4_dispatch_ || direct_urma_channels_ != 0U,
+                    "Q5 requires direct URMA channels, topology probe failed");
+        if (fp4_dispatch_ || std::getenv("DEEPEP_MEGAMOE_URMA_LOG")) {
+            std::fprintf(stderr, "[URMA] rank=%ld physical=%u/%u launch=%u/%u direct=%d input=%s\n",
+                         static_cast<long>(rank_), physical_aic, physical_aiv, platform_.aic, platform_.aiv,
+                         int(direct_urma_channels_ != 0U), fp4_dispatch_ ? "mxfp4" : "mxfp8");
+        }
         const int64_t needed_bytes = urma_workspace_bytes(
             world, intermediate, topk, max_tokens, hidden_, shared_experts, reserved_shared_intermediate_,
-            local_experts, route_weight_before_quant, platform_, direct_urma_channels_ != 0U);
+            local_experts, route_weight_before_quant, platform_, direct_urma_channels_ != 0U, fp4_dispatch_);
         const bool reused_hint = workspace_hint.has_value() && workspace_hint->numel() >= needed_bytes;
         workspace_ =
             reused_hint ? *workspace_hint : torch::empty({needed_bytes}, example.options().dtype(torch::kUInt8));
@@ -394,13 +423,13 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
     BuildUrmaWorkspaceLayout(base_args_, shared_bf16_x_addr_, Address(workspace_), world_, rank_, intermediate_, topk_,
                              max_tokens_, hidden_, shared_experts_,
                              shared_experts_ > 0 ? reserved_shared_intermediate_ : 0, local_experts_,
-                             topk_weights_type_, platform_, direct_urma_channels_ != 0U);
+                             topk_weights_type_, platform_, direct_urma_channels_ != 0U, fp4_dispatch_);
     // Select CV from (world_, max_tokens_) and keep maxPeerChunks anchored to
     // max_tokens_ (from UrmaLayout) so cross-rank dispatchReady/combineReady flag
     // strides and cvRows always match when ranks run with different active BS values.
     const int64_t cv_rows = SelectCv(world_, max_tokens_, variable_token_counts_);
     const int64_t max_recv_rows = world_ * max_tokens_ * topk_;
-    base_args_.config = UrmaLayout(world_, max_tokens_, topk_, hidden_, max_recv_rows, cv_rows, topk_weights_type_);
+    base_args_.config = UrmaLayout(world_, max_tokens_, topk_, hidden_, max_recv_rows, cv_rows, topk_weights_type_, fp4_dispatch_);
     base_args_.config.bs = static_cast<uint32_t>(bs_);
     base_args_.config.intermediate = static_cast<uint32_t>(intermediate_);
     base_args_.config.localExperts = static_cast<uint32_t>(local_experts_);
@@ -443,6 +472,7 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
     CheckTensor(weight_scales2, 4, "weight_scales2");
 
     const bool prequantized = x_scales.has_value();
+    TORCH_CHECK(!fp4_dispatch_ || !prequantized, "Q5 requires original BF16 input");
     TORCH_CHECK(x.scalar_type() == (prequantized ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16),
                 "x must be BF16, or FP8 E4M3 with E8M0 scales");
     if (prequantized) {
@@ -494,6 +524,7 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
         const auto sdtype = shared_weight1->scalar_type();
         shared_is_bf16 = sdtype == torch::kBFloat16;
         const bool shared_is_fp8 = sdtype == c10::ScalarType::Float8_e4m3fn;
+        TORCH_CHECK(!fp4_dispatch_ || (shared_is_fp8 && !shared_is_nz), "Q5 requires Q2 E4M3 ND shared weights");
         TORCH_CHECK((shared_is_bf16 || shared_is_fp8) && shared_weight2->scalar_type() == sdtype,
                     "URMA shared weights must be both FP8 E4M3 or both BF16");
         const int64_t stored_shared = shared_table.has_value() ? 1 : shared_experts_;
@@ -528,7 +559,7 @@ std::tuple<torch::Tensor, torch::Tensor> UrmaPlan::forward(
                 reserved_shared_intermediate_ = shared_i;
                 const int64_t needed_bytes = urma_workspace_bytes(
                     world_, intermediate_, topk_, max_tokens_, hidden_, shared_experts_, reserved_shared_intermediate_,
-                    local_experts_, topk_weights_type_ != 0U, platform_, direct_urma_channels_ != 0U);
+                    local_experts_, topk_weights_type_ != 0U, platform_, direct_urma_channels_ != 0U, fp4_dispatch_);
                 if (workspace_.numel() < needed_bytes) {
                     workspace_ = torch::empty({needed_bytes}, x.options().dtype(torch::kUInt8));
                 }
