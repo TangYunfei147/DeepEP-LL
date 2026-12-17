@@ -179,7 +179,12 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
                                                 bool decoupledShared = false)
 {
     if constexpr (g_coreType == AIC) {
-        if (!decoupledShared) WaitRouteSummary(a, routeTimer);
+        // For Q5, PrepareDeviceRoutes has already joined the AIVs after
+        // quantization and flag reset. SharedView uses only local Q2 inputs,
+        // so the incoming expert histogram is needed first by routed GMM1.
+        if constexpr (!S::kRoutedFp4) {
+            if (!decoupledShared) WaitRouteSummary(a, routeTimer);
+        }
     }
     RunSharedGmm<S, true>(a, block, timer, false, 0U, decoupledShared);
     if constexpr (g_coreType == AIC) {
@@ -191,7 +196,9 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
         // Do not wait for routed compute/shared GMM2: that would create a cycle
         // with the remaining Dispatch data needed by the routed experts.
         if (a.config.bs < 4096U) AtomicAdd(LocalCompletionFlag(a, kLocalFlagSharedGmm1Done), 1);
-        if (decoupledShared) {
+        if constexpr (S::kRoutedFp4) {
+            WaitRouteSummary(a, routeTimer);
+        } else if (decoupledShared) {
             WaitRouteSummary(a, routeTimer, true);
             if (a.config.inputIsBf16 != 0U) {
                 a.x = a.quantX;
