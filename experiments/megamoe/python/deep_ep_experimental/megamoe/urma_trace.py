@@ -87,6 +87,10 @@ EVENTS = (
     "RouteSummary",
     "WaitRouteSummary",
     "DispatchReceiveComplete",
+    "InputQuant",
+    "WaitActivationRing",
+    "WaitGmm2Ring",
+    "WaitSharedActivation",
 )
 METADATA_FIELDS = ("peer", "cv", "fragment", "expert", "row", "rows", "tile_m", "tile_n", "columns")
 SYNC_STAGES = {
@@ -103,6 +107,12 @@ class TraceOverflowError(ValueError):
 
 
 def event_style(event):
+    if event == "InputQuant":
+        return event, "compute.quant", "good", "BF16 quantization including all routed/shared input DMA"
+    if event == "WaitInputScale":
+        return event, "wait.sync", "thread_state_iowait", "GMM1 waits for the dispatched fragment and scale gather"
+    if event == "WaitSharedActivation":
+        return event, "wait.sync", "thread_state_iowait", "Shared GMM2 activation readiness check and any wait"
     if event == "RouteSummary":
         return (
             event,
@@ -189,7 +199,7 @@ def event_style(event):
             event + " [outbound completion]",
             "transport.quiet",
             "thread_state_iowait",
-            "final outbound-peer quiet; end confirms all prior Dispatch/Combine payload PUTs and SO flags to this peer completed",
+            "completion observation for this outgoing QP, after the quiet or secondary QP drain",
         )
     if event == "DispatchReceiveComplete":
         return (
@@ -550,7 +560,7 @@ SUBMISSION_ONLY = 1
 DISPATCH_SEND_TO_RECEIVE = 2
 
 
-def communication_bandwidth(raw, rank, *, world=16, group_size=4, clock_mhz=1000.0):
+def communication_bandwidth(raw, rank, *, world=16, group_size=4, clock_mhz=1000.0, qps_per_peer=None):
     """Effective aggregate payload divided by the class's first-to-last span.
 
     1000 ticks/us follows the existing MegaMoE timer protocol. It is an explicit
@@ -563,6 +573,10 @@ def communication_bandwidth(raw, rank, *, world=16, group_size=4, clock_mhz=1000
     Missing completion never turns a submission rate into bandwidth.
     Older records may include self-copy in INTRA. Detect it from recorded
     payload; direct self Pack/GMM2 writes are not communication payload.
+    Pass qps_per_peer for current kernels: the AIV1 at block
+    qp * (world - 1) + peer_ordinal owns this peer's traffic on this QP.
+    Both QPs contribute payload. Only the primary observes the peer's
+    incoming completion across all active QPs.
     """
     import numpy as np
 
@@ -577,7 +591,17 @@ def communication_bandwidth(raw, rank, *, world=16, group_size=4, clock_mhz=1000
     if values.size < per_cube or values.size % per_cube != 0 or values.dtype.kind not in "iu":
         raise ValueError(f"URMA timer requires a positive multiple of {per_cube} integer values")
     cube_cores = values.size // per_cube
+    if qps_per_peer is None:
+        worker_count = world  # Legacy traces may have self-copy in the last record.
+    else:
+        if type(qps_per_peer) is not int or qps_per_peer < 1:
+            raise ValueError("qps_per_peer must be a positive integer")
+        worker_count = (world - 1) * qps_per_peer
+    if cube_cores < worker_count:
+        raise ValueError("More communication workers than cube cores")
     values = values.reshape(cube_cores, 3, 8, 16)
+    if qps_per_peer is not None and np.any(values[worker_count:, 2, (1, 5), 3]):
+        raise ValueError("URMA payload outside the active QP workers")
     receive_markers = values[..., 5] == DISPATCH_SEND_TO_RECEIVE
     if np.any(receive_markers[:, :, :1]) or np.any(receive_markers[:, :, 2:]):
         raise ValueError("receive timing semantics are valid only for Dispatch")
@@ -596,6 +620,7 @@ def communication_bandwidth(raw, rank, *, world=16, group_size=4, clock_mhz=1000
         rank=rank,
         world=world,
         group_size=group_size,
+        qps_per_peer=qps_per_peer,
         schema=TIMER_SCHEMA,
         clock_mhz=clock_mhz,
         clock_source="caller supplied; default 1000 follows legacy MegaMoE protocol",
@@ -609,8 +634,11 @@ def communication_bandwidth(raw, rank, *, world=16, group_size=4, clock_mhz=1000
         phase_idx = PHASES.index(phase)
         for kind in ("INTRA", "CROSS"):
             selected = []
-            for owner in range(world):
-                peer = _remote_peer_for_worker(rank, owner, world) if owner < world - 1 else rank
+            for owner in range(worker_count):
+                if qps_per_peer is None and owner == world - 1:
+                    peer = rank
+                else:
+                    peer = _remote_peer_for_worker(rank, owner % (world - 1), world)
                 owner_kind = "INTRA" if peer // group_size == rank // group_size else "CROSS"
                 record = values[owner, 2, phase_idx]
                 if owner_kind == kind and record[3] > 0:
@@ -757,27 +785,13 @@ def summarize_bandwidth(records):
 
 def export_diagnostics(group, trace, directory, *, timer_ranks):
     """Export selected ranks, then propagate failures through every rank."""
+    from .urma_timer import export_rank_timer
     from .validation import collective_check
 
     failure = None
     if trace is not None:
         try:
-            buffer = trace.cpu().numpy()
-            if buffer.ndim != 1 or buffer.size < 3 * (HEADER_WORDS + 8 * 16):
-                raise ValueError("Invalid combined timer buffer")
-            capacity = int(buffer[1])
-            per_engine = HEADER_WORDS + capacity * RECORD_WORDS + 8 * 16
-            if capacity < 1 or buffer.size % per_engine != 0:
-                raise ValueError("Invalid combined timer buffer size")
-            timer_numel = (buffer.size // per_engine) * 8 * 16
-            raw, counters = buffer[:-timer_numel], buffer[-timer_numel:]
-            raw.astype("<i8", copy=False).tofile(directory / "urma_trace.bin")
-            export_trace(raw, directory / "urma_trace.json", rank=group.rank(), clock_mhz=1000.0)
-            timing = communication_bandwidth(counters, group.rank(), world=group.size(), clock_mhz=1000.0)
-            timing.update(diagnostic_only=True, selected_timer_ranks=timer_ranks)
-            (directory / "communication_bandwidth.json").write_text(
-                json.dumps(timing, indent=2, allow_nan=False), encoding="utf-8"
-            )
+            export_rank_timer(trace, directory, group.rank(), group.size(), timer_ranks=timer_ranks)
         except Exception as error:
             failure = str(error)
     collective_check(group, "URMA trace export", failure)

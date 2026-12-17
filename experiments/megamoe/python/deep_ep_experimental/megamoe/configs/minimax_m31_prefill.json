@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "model": {
+    "hidden": 6144,
+    "intermediate_hidden": 3072,
+    "num_experts": 128,
+    "num_topk": 4,
+    "num_shared_experts": 1
+  },
+  "bs_values": [4096],
+  "mma_type": "fp4xfp4_fp8xfp4",
+  "shared_weight_bits": 8,
+  "warmup": 10,
+  "iters": 20,
+  "seed": 20260922
+}

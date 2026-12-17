@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .timer.w4a8.__main__ import parse_ranks
 from .performance import alignment_config, collect_profile, enqueue_batch, summarize_rounds
+from .backend import MIXED_MMA, get_backend_override
 
 
 def load_config(name, bs_values=None):
@@ -20,10 +21,15 @@ def load_config(name, bs_values=None):
         path = files(__package__).joinpath("configs", name + ".json")
     config = json.loads(path.read_text(encoding="utf-8"))
     required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
-    supported = required | {"alignment", "shared_weight_bits"}
+    supported = required | {"alignment", "shared_weight_bits", "mma_type"}
     if not required <= set(config) <= supported or config["schema_version"] != 1:
         raise ValueError("Invalid config schema; see the packaged smoke.json")
     config.setdefault("shared_weight_bits", 8)
+    config.setdefault("mma_type", "fp8xfp4")
+    if config["mma_type"] not in ("fp8xfp4", MIXED_MMA):
+        raise ValueError("Invalid benchmark mma_type")
+    if config["mma_type"] == MIXED_MMA and config["shared_weight_bits"] != 8:
+        raise ValueError("Mixed A4W4/A8W4 requires FP8 shared weights")
     if type(config["shared_weight_bits"]) is not int or config["shared_weight_bits"] not in (4, 8):
         raise ValueError("shared_weight_bits must be 4 or 8")
     if set(config["model"]) != {"hidden", "intermediate_hidden", "num_experts", "num_topk", "num_shared_experts"}:
@@ -110,6 +116,13 @@ def accuracy(
         reference="cached_numpy_quantization_aware_not_bitwise",
     )
     report["passed"] &= report["counts_equal"]
+    if spec.get("mma_type") == MIXED_MMA:
+        # Small-magnitude outputs can pass the absolute-error floor even
+        # with A8W4 dispatch. Retain every original check and also bound RMSE.
+        report["policy"] = "cpu_mixed_error_and_relative_rmse"
+        report["relative_rmse_limit"] = 0.02
+        report["relative_rmse_passed"] = report["finite"] and report["relative_rmse"] <= report["relative_rmse_limit"]
+        report["passed"] &= report["relative_rmse_passed"]
     if cumulative_stats is not None:
         report["cumulative_counts_equal"] = bool(np.array_equal(cumulative_stats.cpu().numpy(), 7 + 2 * expected_local))
         report["passed"] &= report["cumulative_counts_equal"]
@@ -122,6 +135,8 @@ def main():
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
+    parser.add_argument("--eager", action="store_true", help="Profile with the eager v2 cache and HCCL protocol")
+    parser.add_argument("--cache-flush-lib", default=os.environ.get("CACHE_FLUSH_LIB"))
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument(
         "--routing",
@@ -139,6 +154,8 @@ def main():
     parser.add_argument("--relative-rmse", type=float, default=0.02, help="Timer on/off output tolerance only")
     args = parser.parse_args()
     config = load_config(args.config, args.bs_values)
+    if args.eager and (args.mode != "perf" or not args.cache_flush_lib or args.check_tokens or config["iters"] < 10):
+        parser.error("--eager requires --mode perf, --cache-flush-lib, full Golden and at least 10 iterations")
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
     import torch
@@ -171,6 +188,7 @@ def run(args, config, group):
         (
             config,
             args.mode,
+            args.eager,
             args.input,
             args.routing,
             args.timer,
@@ -184,7 +202,11 @@ def run(args, config, group):
         raise ValueError("timer rank exceeds EP world size")
     if config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide EP")
-    if args.mode == "accuracy":
+    mma_type = config.get("mma_type", "fp8xfp4")
+    mixed = mma_type == MIXED_MMA
+    if mixed and args.input != "bf16":
+        raise ValueError("MXFP4 dispatch requires BF16 input")
+    if args.mode == "accuracy" or args.eager:
         from .golden import contract, load
 
         error = None
@@ -214,20 +236,27 @@ def run(args, config, group):
         local_rank=int(os.environ["LOCAL_RANK"]),
         timer_ranks=timer_ranks,
         host_coordination="tcpstore",
-        device_communication="shmem_mte",
+        backend_requested=get_backend_override() or "auto",
+        device_communication="pending",
         api="fp8_fp4_mega_moe",
-        numerical_contract="ascend_post_gmm2_route_weight_v1",
+        mma_type=mma_type,
+        numerical_contract="urma_q5_q2_swiglu_v1" if mixed else "ascend_post_gmm2_route_weight_v1",
         measurement="full_moe",
         weight_storage=dict(routed="FP4_E2M1", shared="FP8_E4M3" if config["shared_weight_bits"] == 8 else "FP4_E2M1"),
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
     )
+    if args.eager:
+        from .eager import init_eager
+
+        cache = init_eager(torch, group, args, manifest)
     (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     model = config["model"]
     buffer = SymmBuffer(
         group,
         num_max_tokens_per_rank=max(config["bs_values"]),
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
+        mma_type=mma_type,
         **model,
     )
 
@@ -243,7 +272,10 @@ def run(args, config, group):
     raw = make_weights(
         model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
     )
-    prepared = transform_weights_for_mega_moe(*map(device_pair, raw))
+    prepared = transform_weights_for_mega_moe(
+        *map(device_pair, raw), layout="urma_q5" if mixed else "auto", keep_planar=not mixed
+    )
+    del raw
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
@@ -253,10 +285,11 @@ def run(args, config, group):
             config["seed"] + 100000,
             weight_bits=config["shared_weight_bits"],
         )
-        shared = transform_weights_for_mega_moe(
-            *(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw), shared=True
-        )
+        shared_pairs = tuple(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw)
+        # Q2 consumes the original contiguous E4M3FN ND storage and E8M0 scales.
+        shared = shared_pairs if mixed else transform_weights_for_mega_moe(*shared_pairs, shared=True)
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
+        del shared_raw, shared_pairs
     for bs in config["bs_values"]:
         case = rank_dir / f"bs_{bs}"
         case.mkdir()
@@ -297,6 +330,13 @@ def run(args, config, group):
                 **shared_kwargs,
             )
 
+        if args.eager:
+            from .eager import profile_case
+
+            profile_case(torch, args, config, group, case, bs, call, result, buffer, cache, accuracy, manifest)
+            (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            group.barrier(f"case complete BS={bs}")
+            continue
         prefix = None
         if args.mode == "perf" or args.timer:
             error = None
@@ -316,7 +356,16 @@ def run(args, config, group):
                 )
         for _ in range(config["warmup"]):
             call()
+        if not config["warmup"] and (mixed or get_backend_override() == "urma"):
+            call()  # Verify the launched backend before recording a URMA run.
         torch.npu.synchronize()
+        backend = buffer.last_launched_backend
+        if (mixed or get_backend_override() == "urma") and backend != "urma":
+            raise RuntimeError(f"Requested URMA but native Plan launched {backend!r}")
+        manifest.setdefault("backend_by_bs", {})[str(bs)] = backend
+        manifest["device_communication"] = "shmem_urma" if backend == "urma" else "shmem_mte"
+        (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        print(f"[LAUNCH] rank={rank} BS={bs} mma_type={mma_type} native_backend={backend}", flush=True)
         group.barrier(f"warmup BS={bs}")
         if args.mode == "accuracy":
             stats = torch.full((model["num_experts"] // world,), 7, dtype=torch.int32, device="npu")
@@ -391,27 +440,34 @@ def run(args, config, group):
                 if any(not item["finite"] or item["relative_rmse"] > args.relative_rmse for item in comparisons):
                     raise AssertionError(f"BS={bs}: timer-on/off output mismatch")
             timer_dir = args.output_dir / f"bs_{bs}" / "timer"
-            breakdown = None
-            if timer is not None:
-                from .timer.w4a8.breakdown import compact_events, rank_breakdown
+            if buffer.last_launched_backend == "urma":
+                from .urma_timer import save_urma_timer
 
-                timer_dir.mkdir(parents=True, exist_ok=True)
-                raw_timer = timer.cpu().numpy().astype("<i8", copy=False).reshape(-1)
-                raw_timer.tofile(timer_dir / f"rank_{rank}_npu_time.bin")
-                breakdown = rank_breakdown(compact_events(raw_timer, rank), rank)
-                del raw_timer
-                print(f"[TIMER] rank={rank} BS={bs} raw saved; offline parse required", flush=True)
-            records = group.all_gather(breakdown, f"timer breakdown BS={bs}")
-            if rank == 0:
-                from .timer.w4a8.breakdown import write_breakdown
+                save_urma_timer(timer_dir, timer, rank, group, bs)
+            else:
+                breakdown = None
+                if timer is not None:
+                    from .timer.w4a8.breakdown import compact_events, rank_breakdown
 
-                timer_dir.mkdir(parents=True, exist_ok=True)
-                write_breakdown([r for r in records if r is not None], timer_dir, f"BS={bs}")
+                    timer_dir.mkdir(parents=True, exist_ok=True)
+                    raw_timer = timer.cpu().numpy().astype("<i8", copy=False).reshape(-1)
+                    raw_timer.tofile(timer_dir / f"rank_{rank}_npu_time.bin")
+                    breakdown = rank_breakdown(compact_events(raw_timer, rank), rank)
+                    del raw_timer
+                    print(f"[TIMER] rank={rank} BS={bs} raw saved; offline parse required", flush=True)
+                records = group.all_gather(breakdown, f"timer breakdown BS={bs}")
+                if rank == 0:
+                    from .timer.w4a8.breakdown import write_breakdown
+
+                    timer_dir.mkdir(parents=True, exist_ok=True)
+                    write_breakdown([r for r in records if r is not None], timer_dir, f"BS={bs}")
             del timer
         del prefix
         group.barrier(f"case complete BS={bs}")
     group.barrier("before SHMEM teardown")
     buffer.destroy()
+    if args.eager:
+        torch.distributed.destroy_process_group()
     group.close()
 
 

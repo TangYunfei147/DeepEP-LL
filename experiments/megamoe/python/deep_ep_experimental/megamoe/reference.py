@@ -59,6 +59,32 @@ def dequantize_input(codes, scales):
     return fp8_decode(codes) * np.repeat(scale, 32, axis=-1)
 
 
+def quantize_input_fp4(x):
+    """BF16 → MXFP4 E2M1, low nibble first, E8M0 per 32 features.
+
+    Match CANN ComputeMaxExp/ComputeScale (E2M1 emax=2) and
+    ComputeFp4Data<BF16, E2M1, ..., CAST_RINT>. Extract the BF16
+    exponent directly, so powers of two and zero blocks are unambiguous.
+    """
+    x = bf16(x)
+    if x.shape[-1] % 32 or not np.isfinite(x).all():
+        raise ValueError("Finite inputs and K divisible by 32 are required")
+    blocks = x.reshape(*x.shape[:-1], x.shape[-1] // 32, 32)
+    maximum = np.abs(blocks).max(axis=-1)
+    biased = (maximum.view(np.uint32) >> 23).astype(np.int16)
+    scales = np.maximum(biased - 2, 0).astype(np.uint8)
+    values = np.ldexp(blocks, (127 - scales.astype(np.int16))[..., None])
+    # CANN clears the inverse scale for groups with no normal BF16 exponent.
+    values[biased == 0] = 0
+    magnitude = np.abs(values.reshape(x.shape))
+    # Strict inequalities select the lower code at ties. Round odd ties up.
+    codes = np.searchsorted(np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5], np.float32), magnitude)
+    codes = codes.astype(np.uint8)
+    codes += (magnitude == 0.75) | (magnitude == 1.75) | (magnitude == 3.5)
+    codes |= np.signbit(x).astype(np.uint8) << 3
+    return codes[..., 0::2] | (codes[..., 1::2] << 4), scales
+
+
 def unpack_weight(pair, *, weight_bits=4):
     packed, scales = pair
     packed = np.asarray(packed, dtype=np.uint8)

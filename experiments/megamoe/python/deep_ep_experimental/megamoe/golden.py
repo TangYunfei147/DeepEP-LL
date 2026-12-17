@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import tempfile
 
+from .backend import MIXED_MMA
+
 DEFAULT_WORKERS = min(16, os.cpu_count() or 1)
 
 
@@ -32,6 +34,11 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         raise ValueError("Global experts must divide positive EP size")
     if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed"):
         raise ValueError("Invalid Golden input/routing")
+    mma_type = config.get("mma_type", "fp8xfp4")
+    if mma_type not in ("fp8xfp4", MIXED_MMA):
+        raise ValueError("Unsupported Golden mma_type")
+    if mma_type == MIXED_MMA and (input_kind != "bf16" or config.get("shared_weight_bits", 8) != 8):
+        raise ValueError("Mixed Golden requires BF16 input and FP8 shared weights")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
     source = inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")
@@ -45,7 +52,8 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
-        numerical_contract="ascend_post_gmm2_route_weight_v1",
+        mma_type=mma_type,
+        numerical_contract="urma_q5_q2_swiglu_v1" if mma_type == MIXED_MMA else "ascend_post_gmm2_route_weight_v1",
         weight_storage=dict(
             routed="FP4_E2M1", shared="FP8_E4M3" if config.get("shared_weight_bits", 8) == 8 else "FP4_E2M1"
         ),
@@ -125,13 +133,16 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     """Compute a node's source ranks together; bound dense weights by worker count."""
     import numpy as np
     from .benchmark import inputs
-    from .reference import bf16, dequantize_input, expert_forward, make_weights, quantize_input, unpack_weight
+    from .reference import (
+        bf16, dequantize_input, expert_forward, make_weights, quantize_input, quantize_input_fp4, unpack_weight,
+    )
 
     if workers < 1 or chunk_tokens < 1 or not ranks or len(set(ranks)) != len(ranks):
         raise ValueError("Need positive workers/chunk_tokens and distinct source ranks")
     if any(not 0 <= rank < spec["world"] for rank in ranks):
         raise ValueError("Golden source rank exceeds EP size")
     model, bs, world = spec["model"], spec["bs"], spec["world"]
+    mixed = spec["mma_type"] == MIXED_MMA
     local = model["num_experts"] // world
     selected = token_indices(bs, spec["check_tokens"])
     counts = np.zeros(model["num_experts"], dtype=np.int64)
@@ -140,14 +151,21 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
         x, ids, weights = inputs(config, source, bs, spec["routing"], world=world)
         counts += np.bincount(ids.ravel(), minlength=len(counts))
         if source in ranks:
-            sources[source] = (dequantize_input(*quantize_input(x[selected])), ids[selected], weights[selected])
+            # Shared A8W8 always starts from the original BF16 input. Requantizing
+            # the decoded dispatch record would lose the independent Q2 branch.
+            shared_x = dequantize_input(*quantize_input(x[selected]))
+            routed_x = unpack_weight(quantize_input_fp4(x[selected])) if mixed else shared_x
+            sources[source] = (routed_x, ids[selected], weights[selected], shared_x)
         if source == 0 or (source + 1) % 8 == 0:
             print(f"[GOLDEN] BS={bs} input/counts source={source + 1}/{world}", flush=True)
     x = np.concatenate([sources[rank][0] for rank in ranks])
+    shared_x = np.concatenate([sources[rank][3] for rank in ranks]) if mixed else x
     ids = np.concatenate([sources[rank][1] for rank in ranks])
     weights = np.concatenate([sources[rank][2] for rank in ranks])
     del sources
     output = np.zeros_like(x)
+    # Combine uses FP32 TopK slot order even if the experts finish out of order.
+    slots = np.empty((*ids.shape, x.shape[1]), dtype=np.float32) if mixed else None
 
     def jobs():
         for owner in range(world):
@@ -159,7 +177,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
             for expert in needed:
                 token, slot = np.where(ids == owner * local + expert)
                 pair = tuple((data[expert], scale[expert]) for data, scale in raw)
-                yield token, weights[token, slot], pair
+                yield token, slot, pair
         shared = model["num_shared_experts"]
         if shared:
             raw = make_weights(
@@ -173,16 +191,17 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
                 yield np.arange(len(x)), None, tuple((data[expert], scale[expert]) for data, scale in raw)
 
     def forward(job):
-        token, route_weight, pair = job
-        bits = config.get("shared_weight_bits", 8) if route_weight is None else 4
+        token, slot, pair = job
+        bits = config.get("shared_weight_bits", 8) if slot is None else 4
+        expert_x = shared_x if slot is None else x
         w1, w2 = (unpack_weight(projection, weight_bits=bits) for projection in pair)
         result = np.empty((len(token), model["hidden"]), dtype=np.float32)
         for start in range(0, len(token), chunk_tokens):
             stop = start + chunk_tokens
-            result[start:stop] = expert_forward(x[token[start:stop]], w1, w2)
-        if route_weight is not None:
-            result *= route_weight[:, None]
-        return token, result
+            result[start:stop] = expert_forward(expert_x[token[start:stop]], w1, w2)
+        if slot is not None:
+            result *= weights[token, slot, None]
+        return token, slot, result
 
     # 有界提交、按专家顺序累加：避免一次展开全部专家，避免线程完成次序改变归约。
     pending, iterator, completed = deque(), iter(jobs()), 0
@@ -195,11 +214,21 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
                 pending.append(pool.submit(forward, job))
             if not pending:
                 break
-            token, result = pending.popleft().result()
-            np.add.at(output, token, result)
+            token, slot, result = pending.popleft().result()
+            if slots is not None and slot is not None:
+                slots[token, slot] = result
+            else:
+                if slots is not None:
+                    for k in range(ids.shape[1]):
+                        output += slots[:, k]
+                    slots = None
+                np.add.at(output, token, result)
             completed += 1
             if completed == 1 or completed % 16 == 0:
                 print(f"[GOLDEN] BS={bs} ranks={ranks} experts_done={completed}", flush=True)
+    if slots is not None:  # No shared experts.
+        for k in range(ids.shape[1]):
+            output += slots[:, k]
     output = bf16(output)
     return {
         rank: (
